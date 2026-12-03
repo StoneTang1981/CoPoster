@@ -18,6 +18,37 @@ static std::int64_t epoch_now() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+static bool handoff_thread_id(const std::string& id) {
+    static const std::regex pattern("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
+    return std::regex_match(id, pattern);
+}
+
+static Json visible_bindings(const Json& config, const fs::path& control) {
+    auto bindings = read_object(control / "bindings.json");
+    for (const auto& [chat, binding] : config.at("groups").items()) {
+        const auto thread = field(binding, "thread_id");
+        if (!bindings.contains(thread)) {
+            bindings[thread] = {{"chat_id", chat}, {"thread_id", thread}};
+        }
+    }
+    for (auto it = bindings.begin(); it != bindings.end();) {
+        if (!field(it.value(), "handoff_target").empty()) it = bindings.erase(it);
+        else ++it;
+    }
+    return bindings;
+}
+
+static bool handoff_reserved(const Json& requests, const std::string& thread) {
+    for (const auto& [_, request] : requests.items()) {
+        if (field(request, "destination") == thread) return true;
+    }
+    return false;
+}
+
+static bool handoff_in_progress(const Json& request) {
+    return !field(request, "destination").empty() || request.value("expires_at", std::int64_t{0}) > epoch_now();
+}
+
 static fs::path project_path(std::string path) {
 #ifndef _WIN32
     if (path.size() > 2 && path[1] == ':') {
@@ -150,6 +181,15 @@ button:disabled{opacity:.55;cursor:default}nav{display:flex;flex-wrap:wrap;gap:1
 <label for="thread">Codex 会话 ID</label><input id="thread" required>
 <label for="group">已有飞书私有群 ID（留空则新建）</label><input id="group">
 <button>绑定会话</button></form><ul id="bindings"></ul></section>
+<section><h2>接续正式交接</h2>
+<p>交接前预约原群。Codex 确认交接成功后，填入新会话 ID 并提交迁移。</p>
+<form id="handoff">
+<label for="handoff-source">原 Codex 会话 ID</label><input id="handoff-source" required>
+<label for="handoff-destination">交接完成后的新会话 ID</label><input id="handoff-destination">
+<button type="submit" value="prepare_handoff">预约交接</button>
+<button type="submit" value="confirm_handoff">确认交接成功并迁移</button>
+<button type="submit" value="cancel_handoff">取消预约或迁移</button>
+</form><ul id="handoffs"></ul></section>
 <p id="notice" role="status"></p></main>
 <script>
 const token=')HTML" + token + R"HTML(';
@@ -203,6 +243,9 @@ async function load(){
  $('service').textContent=s.running?'运行中':'未检测到运行';
  listProjects(s.projects||[]);
  listBindings(s);
+ list($('handoffs'),Object.entries(s.handoff_requests||{}).map(([id,job])=>
+   id+' · '+((s.handoff_results||{})[id]?.message||
+     (job.destination?'等待迁移':'已预约，等待交接完成'))));
  const p=s.private_setup||{}, info=$('private-status'), command=$('private-command');
  if(p.bound){
   $('private-setup').hidden=true;
@@ -265,6 +308,8 @@ $('path').onchange=()=>{projectEdited=false;updateProjectCheckbox();};
 $('enabled').onchange=()=>{projectEdited=true;};
 $('manual').onsubmit=e=>{e.preventDefault();save({action:'bind',thread:$('thread').value,chat:$('group').value});};
 $('private-setup').onsubmit=e=>{e.preventDefault();save({action:'pair_private',thread:$('private-thread').value.trim()});};
+$('handoff').onsubmit=e=>{e.preventDefault();save({action:e.submitter.value,
+ source:$('handoff-source').value.trim(),destination:$('handoff-destination').value.trim()});};
 load();setInterval(load,5000);setInterval(()=>{if(!$('diagnostics').hidden)loadDiagnostics();},5000);
 </script></html>)HTML";
 }
@@ -347,11 +392,7 @@ static void settings_ui(const fs::path& config_file) {
                     {"listener_ready",
                     feishu_listener_ready(config_file, running)}}.dump();
             } else if (request.starts_with("GET /state HTTP/")) {
-                auto bindings = read_object(control / "bindings.json");
-                for (const auto& [chat, binding] : config.at("groups").items()) {
-                    const auto thread = field(binding, "thread_id");
-                    if (!bindings.contains(thread)) bindings[thread] = {{"chat_id", chat}, {"thread_id", thread}};
-                }
+                auto bindings = visible_bindings(config, control);
                 auto deletions = Json::object();
                 const auto jobs = control / "deletions";
                 if (fs::is_directory(jobs)) {
@@ -377,14 +418,12 @@ static void settings_ui(const fs::path& config_file) {
                 }
                 const auto settings = read_object(settings_file);
                 response = Json{{"settings", settings}, {"bindings", bindings}, {"projects", available_projects(live_config, settings)},
+                    {"handoff_requests", settings.value("handoff_requests", Json::object())},
+                    {"handoff_results", read_object(control / "handoff-results.json")},
                     {"deletions", deletions}, {"running", epoch_now() - heartbeat < 20},
                     {"card_actions", live_config.value("enable_card_actions", false)}, {"private_setup", private_setup}}.dump();
             } else if (request.starts_with("GET /diagnostics HTTP/")) {
-                auto bindings = read_object(control / "bindings.json");
-                for (const auto& [chat, binding] : config.at("groups").items()) {
-                    const auto thread = field(binding, "thread_id");
-                    if (!bindings.contains(thread)) bindings[thread] = {{"chat_id", chat}, {"thread_id", thread}};
-                }
+                auto bindings = visible_bindings(config, control);
                 const auto probe = read_object(control / "diagnostic-result.json");
                 const auto deletions = control / "deletions";
                 if (fs::is_directory(deletions)) {
@@ -471,6 +510,42 @@ static void settings_ui(const fs::path& config_file) {
                     }
                     save(settings_file, settings);
                     response = Json{{"message", "项目设置已保存"}}.dump();
+                } else if (action == "prepare_handoff" || action == "confirm_handoff" || action == "cancel_handoff") {
+                    const auto source = field(data, "source");
+                    const auto destination = field(data, "destination");
+                    if (!handoff_thread_id(source)) throw std::runtime_error("原会话 ID 无效");
+                    auto requests = settings.value("handoff_requests", Json::object());
+                    if (action == "cancel_handoff") {
+                        requests.erase(source);
+                        response = Json{{"message", "已取消尚未执行的交接迁移"}}.dump();
+                    } else {
+                        const auto bindings = visible_bindings(config, control);
+                        const auto original = read_object(control / "bindings.json").value(source, Json::object());
+                        if (action == "confirm_handoff" && handoff_thread_id(destination) &&
+                            field(original, "handoff_target") == destination) {
+                            response = Json{{"message", "交接已完成，原群由新会话继续使用"}}.dump();
+                        } else if (!bindings.contains(source)) {
+                            throw std::runtime_error("原会话没有飞书群绑定");
+                        } else if (action == "prepare_handoff") {
+                            if (!field(requests.value(source, Json::object()), "destination").empty()) {
+                                throw std::runtime_error("已有待处理的交接迁移");
+                            }
+                            requests[source] = {{"expires_at", epoch_now() + 900}};
+                            response = Json{{"message", "已预约原群，等待正式交接完成"}}.dump();
+                        } else {
+                            if (!handoff_thread_id(destination) || source == destination) throw std::runtime_error("新会话 ID 无效");
+                            const auto existing = field(requests.value(source, Json::object()), "destination");
+                            if (!existing.empty() && existing != destination) throw std::runtime_error("原会话已有待处理的迁移");
+                            requests.erase(source);
+                            if (bindings.contains(destination) || handoff_reserved(requests, destination)) {
+                                throw std::runtime_error("新会话已绑定群或已有待处理的迁移");
+                            }
+                            requests[source] = {{"destination", destination}, {"operation_id", field(data, "operation_id")}};
+                            response = Json{{"message", "已确认交接，服务会在队列清空后迁移原群"}}.dump();
+                        }
+                    }
+                    settings["handoff_requests"] = std::move(requests);
+                    save(settings_file, settings);
                 } else if (action == "pair_private") {
                     const auto thread = field(data, "thread");
                     if (!std::regex_match(thread, std::regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"))) {
@@ -478,7 +553,8 @@ static void settings_ui(const fs::path& config_file) {
                     }
                     if (!read_object(control / "private-binding.json").empty()) throw std::runtime_error("已经绑定了一个私聊对话");
                     const auto groups = config.at("groups");
-                    if (read_object(control / "bindings.json").contains(thread) ||
+                    if (handoff_reserved(settings.value("handoff_requests", Json::object()), thread) ||
+                        read_object(control / "bindings.json").contains(thread) ||
                         settings.value("manual", Json::object()).contains(thread) ||
                         std::any_of(groups.begin(), groups.end(), [&](const auto& group) {
                             return field(group, "thread_id") == thread;
@@ -513,6 +589,12 @@ static void settings_ui(const fs::path& config_file) {
                         throw std::runtime_error("会话或群 ID 无效");
                     }
                     const auto pairing = read_object(control / "private-setup.json");
+                    if (handoff_reserved(settings.value("handoff_requests", Json::object()), thread)) {
+                        throw std::runtime_error("该对话正在等待交接迁移");
+                    }
+                    if (!field(read_object(control / "bindings.json").value(thread, Json::object()), "handoff_target").empty()) {
+                        throw std::runtime_error("该对话的飞书群已交接给新会话");
+                    }
                     if ((pairing.value("expires_at", std::int64_t{0}) > epoch_now() && field(pairing, "thread_id") == thread) ||
                         field(read_object(control / "private-binding.json"), "thread_id") == thread) {
                         throw std::runtime_error("该对话用于 CodexPoster 私聊");
@@ -525,11 +607,11 @@ static void settings_ui(const fs::path& config_file) {
                     if (!std::regex_match(thread, std::regex("[0-9a-fA-F-]{36}"))) {
                         throw std::runtime_error("会话 ID 无效");
                     }
-                    auto bindings = read_object(control / "bindings.json");
-                    auto chat = bindings.contains(thread) ? field(bindings.at(thread), "chat_id") : "";
-                    for (const auto& [id, binding] : config.at("groups").items()) {
-                        if (field(binding, "thread_id") == thread) chat = id;
+                    if (handoff_in_progress(settings.value("handoff_requests", Json::object()).value(thread, Json::object()))) {
+                        throw std::runtime_error("请先完成或取消该会话的交接迁移");
                     }
+                    auto bindings = visible_bindings(config, control);
+                    auto chat = bindings.contains(thread) ? field(bindings.at(thread), "chat_id") : "";
                     if (chat.empty()) throw std::runtime_error("会话没有绑定飞书群");
                     const auto jobs = control / "deletions";
                     fs::create_directories(jobs);

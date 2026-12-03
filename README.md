@@ -47,11 +47,30 @@ The direct chat has one dedicated conversation per installation. Sending `状态
 
 - **Manual binding is the default.** Use settings to create a private group or select an existing private group containing the configured user and the bot.
 - **Automatic group creation is opt-in per Codex project.** The first eligible desktop answer after activation creates a group for that conversation. Existing groups are reused, Git worktrees are mapped to their project, and historical replies are skipped.
+- **Confirmed handoffs can reuse a group.** Use **接续正式交接** (Resume a confirmed handoff) in settings or the local helper below. Ordinary forks retain the project's normal group creation behavior.
 - **Desktop takeover pauses group delivery.** A desktop input pauses output to the group and sends a notice. The first regular Feishu message after a pause resumes delivery. The next message goes to Codex. `状态`, `/help`, `帮助`, and `命令` are read-only while paused.
 - **Screenshots and files are supported.** CoPoster sends screenshots to Codex as images and supplies local paths for downloaded files. Each message can contain up to eight attachments, with a 25 MiB limit per attachment.
 - **Progress, task control, and approvals are optional.** The settings page can enable a progress card and task control per group. `/steer <message>` and `/stop` require an App Server connection that can control the active turn. A desktop-owned turn may need to be controlled from Codex Desktop. Approval buttons apply to a single request.
 - **Group appearance is configurable.** Groups default to the `Codex：` prefix and follow the Codex conversation title. Set `prefix`, `avatar_file`, or `follow_title` in `group_appearance` or a group's `appearance` object. To use a local default avatar, place an image you can use at `assets/codex.png`. If no image is supplied, CoPoster keeps the existing avatar.
 - **Archiving preserves the group.** The settings page can permanently delete a conversation and disband its group. With `watch_desktop_deletions` enabled, the service can also disband the corresponding group after confirming a permanent deletion in Codex Desktop.
+
+## Reuse a group after a Codex handoff
+
+Before starting a formal Codex handoff, reserve the old conversation's group in settings or run:
+
+```powershell
+.\scripts\record-handoff.ps1 -Action Prepare -SourceThread '<old-id>'
+```
+
+After the official handoff reports success, submit the old and new IDs. An agent should wait for the official operation result before using `Confirm`. If supplied, `-OperationId` records the identifier reported by Codex.
+
+```powershell
+.\scripts\record-handoff.ps1 -Action Confirm -SourceThread '<old-id>' -DestinationThread '<new-id>'
+```
+
+The service checks the new conversation's lineage and both Codex records, waits for the old message queue to clear, then moves the same Feishu group to the new conversation. The group history and pause state carry over. Earlier desktop answers are skipped. Permanently deleting the old Codex conversation cannot disband the transferred group.
+
+Use `-Action Cancel -SourceThread '<old-id>'` if the handoff fails or is abandoned. An unconfirmed reservation expires after 15 minutes. Codex's local fork metadata also appears on ordinary forks, so handoffs performed outside this workflow need an explicit confirmation. Submit it before the new conversation gets a separate group.
 
 ## Local configuration
 

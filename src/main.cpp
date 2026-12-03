@@ -188,9 +188,12 @@ public:
         process_.send({{"method", "initialized"}});
     }
     std::string read(const std::string& thread_id) {
-        const auto thread = call("thread/read", {{"threadId", thread_id}}).at("thread");
+        return field(snapshot(thread_id), "name");
+    }
+    Json snapshot(const std::string& thread_id) {
+        auto thread = call("thread/read", {{"threadId", thread_id}}).at("thread");
         if (field(thread, "id") != thread_id) throw std::runtime_error("Codex returned a different thread");
-        return field(thread, "name");
+        return thread;
     }
     void delete_thread(const std::string& thread_id) {
         call("thread/delete", {{"threadId", thread_id}});
@@ -231,6 +234,10 @@ public:
             params["cursor"] = cursor;
         }
         return "";
+    }
+    bool queue_empty(const std::string& thread) {
+        const auto result = call("thread/queue/list", {{"threadId", thread}, {"limit", 1}});
+        return result.at("data").empty() && field(result, "nextCursor").empty();
     }
 private:
     Json call(const std::string& method, Json params) {
@@ -488,11 +495,16 @@ public:
         if (!control.empty()) {
             fs::create_directories(control);
             const auto existing = read_object(control / "bindings.json");
+            auto& groups = config_["groups"];
+            for (auto item = groups.begin(); item != groups.end();) {
+                const auto saved = existing.value(field(item.value(), "thread_id"), Json::object());
+                if (!field(saved, "handoff_target").empty()) item = groups.erase(item);
+                else ++item;
+            }
             for (const auto& [thread, binding] : existing.items()) {
                 const auto chat = field(binding, "chat_id");
-                if (!chat.empty() && !config_["groups"].contains(chat)) config_["groups"][chat] = binding;
+                if (!chat.empty() && field(binding, "handoff_target").empty() && !groups.contains(chat)) groups[chat] = binding;
             }
-            auto& groups = config_["groups"];
             for (auto item = groups.begin(); item != groups.end();) {
                 const auto job = read_object(control / "deletions" / (field(item.value(), "thread_id") + ".json"));
                 if (job.value("codex_deleted", false)) item = groups.erase(item);
@@ -560,6 +572,7 @@ public:
             if (std::chrono::steady_clock::now() >= next_discovery) {
                 const auto control = local_path(field(config_, "control_directory"));
                 if (!control.empty()) save(control / "heartbeat.json", {{"time", epoch_now()}});
+                process_handoffs();
                 observe_desktop_deletions();
                 process_deletions();
                 discover();
@@ -677,6 +690,145 @@ private:
         }
         return false;
     }
+    static fs::path handoff_rollout(const fs::path& root, const std::string& thread) {
+        if (!fs::is_directory(root)) return {};
+        const auto suffix = "-" + thread + ".jsonl";
+        fs::path result;
+        for (const auto& entry : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied)) {
+            if (!path_text(entry.path().filename()).ends_with(suffix) || !entry.is_regular_file()) continue;
+            if (!result.empty()) throw std::runtime_error("会话存在多个本地记录");
+            result = entry.path();
+        }
+        return result;
+    }
+    bool handoff_delivery_idle(const std::string& source) const {
+        if (queue_workers_.contains(source)) return false;
+        for (const auto& [_, approval] : approvals_) {
+            if (approval.thread == source && approval.closing_text.empty()) return false;
+        }
+        for (const auto& entry : fs::directory_iterator(directory_)) {
+            if (entry.path().extension() != ".json" || entry.path() == desktop_cursor_path(source)) continue;
+            const auto job = read_object(entry.path());
+            if (field(job, "thread_id") != source) continue;
+            const auto state = field(job, "state");
+            if (state == "received" || state == "queue_requested" || state == "queued" ||
+                state == "control_requested" || state == "codex_completed" || state == "feishu_accepted") return false;
+        }
+        return true;
+    }
+    std::string transfer_handoff(const fs::path& control, const std::string& source, const Json& request) {
+        const auto destination = field(request, "destination");
+        if (!handoff_thread_id(source) || !handoff_thread_id(destination) || source == destination) {
+            throw std::runtime_error("交接会话 ID 无效");
+        }
+        const auto binding_file = control / "bindings.json";
+        auto saved = read_object(binding_file);
+        if (field(saved.value(source, Json::object()), "handoff_target") == destination) return "已迁移，原群由新会话继续使用";
+        auto& groups = config_.at("groups");
+        const auto old = std::find_if(groups.begin(), groups.end(), [&](const auto& binding) {
+            return field(binding, "thread_id") == source;
+        });
+        if (old == groups.end()) throw std::runtime_error("原会话没有可迁移的群");
+        const auto chat = old.key();
+        if (!std::regex_match(chat, std::regex("oc_[A-Za-z0-9_]+"))) throw std::runtime_error("原飞书群 ID 无效");
+        const auto pairing = read_object(control / "private-setup.json");
+        if (saved.contains(destination) ||
+            std::any_of(groups.begin(), groups.end(), [&](const auto& binding) { return field(binding, "thread_id") == destination; }) ||
+            field(read_object(control / "private-binding.json"), "thread_id") == destination ||
+            (pairing.value("expires_at", std::int64_t{0}) > epoch_now() && field(pairing, "thread_id") == destination)) {
+            throw std::runtime_error("新会话已经绑定或预约了其他飞书会话");
+        }
+        if (fs::exists(control / "deletions" / (source + ".json")) ||
+            fs::exists(control / "deletions" / (destination + ".json")) ||
+            routing_held(source) || routing_held(destination)) throw std::runtime_error("会话存在删除或路由限制");
+        if (!handoff_delivery_idle(source)) return "等待原会话消息处理完成";
+
+        const auto sessions = local_path(field(config_, "sessions_directory"));
+        const auto archived = sessions.parent_path() / "archived_sessions";
+        const auto original_file = handoff_rollout(archived, source);
+        const auto target_file = handoff_rollout(sessions, destination);
+        if (original_file.empty() || target_file.empty()) return "等待旧会话归档及新会话记录就绪";
+        std::ifstream log(target_file, std::ios::binary);
+        std::string first;
+        std::getline(log, first);
+        const auto meta = Json::parse(first).at("payload");
+        const auto cwd = field(meta, "cwd");
+        const auto history = meta.value("history_base", Json::object());
+        if (field(meta, "id") != destination || cwd.empty() || field(meta, "forked_from_id") != source ||
+            (history.is_object() && field(history, "thread_id") != "" && field(history, "thread_id") != source)) {
+            throw std::runtime_error("新会话记录与确认的交接来源不符");
+        }
+        const auto offset = fs::file_size(target_file);
+        const auto source_turn = current_turn(original_file);
+        const auto target_turn = current_turn(target_file);
+        if ((source_turn && !source_turn->empty()) || (target_turn && !target_turn->empty())) return "等待新旧会话结束执行";
+        log.clear();
+        log.seekg(static_cast<std::streamoff>(offset) - 1);
+        if (log.get() != '\n') return "等待新会话记录写入完毕";
+
+        Codex codex(field(config_, "codex_cli"));
+        if (!codex.persisted_threads(Json::array({source}), true).contains(source) ||
+            !codex.persisted_threads(Json::array({destination}), false).contains(destination)) {
+            return "等待 Codex 确认旧会话归档及新会话生效";
+        }
+        const auto destination_thread = codex.snapshot(destination);
+        const auto destination_status = field(destination_thread.value("status", Json::object()), "type");
+        if (destination_status != "idle" && destination_status != "notLoaded") return "等待新会话进入空闲";
+        if (!codex.queue_empty(source)) return "等待原 Codex 队列清空";
+        const auto group = feishu({"api", "GET", "/open-apis/im/v1/chats/" + chat});
+        if (field(group, "chat_type") != "private" || field(group, "owner_id") != field(config_, "allowed_sender") ||
+            field(group, "user_count") != "1" || field(group, "bot_count") != "1") {
+            throw std::runtime_error("原飞书群已经不符合私有群绑定条件");
+        }
+        auto next = old.value();
+        next["thread_id"] = destination;
+        next["chat_id"] = chat;
+        next["transcript"] = path_text(target_file);
+        next["recorded_cwd"] = cwd;
+        next["auto_since"] = 0;
+        next["handoff_from"] = source;
+        const auto title = field(destination_thread, "name");
+        if (!title.empty()) next["title"] = title;
+        const auto requests = read_object(control / "settings.json").value("handoff_requests", Json::object());
+        if (requests.value(source, Json::object()) != request || fs::exists(control / "deletions" / (source + ".json")) ||
+            fs::file_size(target_file) != offset) return "交接请求或会话记录已更新，等待重新检查";
+
+        Json cursor{{"offset", offset}, {"active", Json::object()}};
+        const auto pause = field(desktop_cursor(source), "pause_turn");
+        if (!pause.empty()) cursor.update(Json{{"pause_turn", pause}, {"inherited_pause", true}});
+        next["handoff_cursor"] = std::move(cursor);
+        // Publish the route, initial cursor and old-route tombstone in one atomic write.
+        saved[source] = {{"thread_id", source}, {"chat_id", chat}, {"handoff_target", destination}};
+        saved[destination] = next;
+        save(binding_file, saved);
+        groups[chat] = std::move(next);
+        std::cout << "GROUP_HANDOFF " << source << ' ' << destination << ' ' << chat << std::endl;
+        return "已迁移，原群由新会话继续使用";
+    }
+    void process_handoffs() {
+        const auto control = local_path(field(config_, "control_directory"));
+        if (control.empty()) return;
+        try {
+            const auto requests = read_object(control / "settings.json").value("handoff_requests", Json::object());
+            if (requests.empty()) return;
+            std::lock_guard lock(mutex_);
+            const auto file = control / "handoff-results.json";
+            auto results = Json::object();
+            for (const auto& [source, request] : requests.items()) {
+                std::string message;
+                try {
+                    if (!field(request, "destination").empty()) message = transfer_handoff(control, source, request);
+                    else if (request.value("expires_at", std::int64_t{0}) <= epoch_now()) message = "交接预约已过期";
+                } catch (const std::exception& error) {
+                    message = error.what();
+                }
+                if (!message.empty()) results[source] = {{"message", message}};
+            }
+            if (results != read_object(file)) save(file, results);
+        } catch (const std::exception& error) {
+            std::cerr << "Group handoff: " << error.what() << '\n';
+        }
+    }
     void observe_desktop_deletions() {
         if (!config_.value("watch_desktop_deletions", false)) return;
         const auto control = local_path(field(config_, "control_directory"));
@@ -697,12 +849,14 @@ private:
             if (active.empty() && archived.empty()) return;
             const auto lifecycle = control / "desktop-lifecycle.json";
             auto observations = read_object(lifecycle);
+            const auto handoffs = read_object(control / "settings.json").value("handoff_requests", Json::object());
             const auto jobs = control / "deletions";
             auto next = observations;
             for (const auto& [chat, binding] : groups.items()) {
                 const auto thread = field(binding, "thread_id");
                 if (!std::regex_match(chat, std::regex("oc_[A-Za-z0-9]+")) ||
                     !std::regex_match(thread, std::regex("[0-9a-fA-F-]{36}"))) continue;
+                if (handoff_in_progress(handoffs.value(thread, Json::object()))) continue;
                 const auto job = jobs / (thread + ".json");
                 if (fs::exists(job)) continue;
                 auto previous = observations.value(thread, Json::object());
@@ -757,6 +911,10 @@ private:
                 }
                 auto& groups = config_.at("groups");
                 auto bindings = read_object(control / "bindings.json");
+                if (!field(bindings.value(thread, Json::object()), "handoff_target").empty() ||
+                    (groups.contains(chat) && field(groups.at(chat), "thread_id") != thread)) {
+                    throw std::runtime_error("群已迁移到其他会话");
+                }
                 if (!job.value("codex_deleted", false) &&
                     (!groups.contains(chat) || field(groups.at(chat), "thread_id") != thread)) {
                     throw std::runtime_error("会话与群的绑定已经变更");
@@ -802,6 +960,7 @@ private:
             const auto settings = read_object(control / "settings.json");
             const auto automatic = automatic_projects(settings);
             const auto manual = settings.value("manual", Json::object());
+            const auto handoffs = settings.value("handoff_requests", Json::object());
             if (automatic.empty() && manual.empty()) return;
             const auto desktop = read_object(sessions.parent_path() / ".codex-global-state.json");
             std::int64_t earliest = epoch_now();
@@ -829,6 +988,9 @@ private:
                 const auto& meta = row.at("payload");
                 const auto thread = field(meta, "id");
                 if (thread.empty() || field(meta, "cwd").empty() || bindings.contains(thread) || routing_held(thread)) continue;
+                const auto reservation = handoffs.value(field(meta, "forked_from_id"), Json::object());
+                if (handoff_reserved(handoffs, thread) || (field(reservation, "destination").empty() &&
+                    reservation.value("expires_at", std::int64_t{0}) > epoch_now())) continue;
                 if (thread == field(private_route, "thread_id") ||
                     (pairing.value("expires_at", std::int64_t{0}) > epoch_now() && thread == field(pairing, "thread_id"))) continue;
                 const auto& groups = config_.at("groups");
@@ -920,7 +1082,12 @@ private:
     }
     Json desktop_cursor(const std::string& thread) const {
         const auto path = desktop_cursor_path(thread);
-        if (!fs::exists(path)) return {{"offset", 0}, {"active", Json::object()}};
+        if (!fs::exists(path)) {
+            for (const auto& binding : config_.at("groups")) {
+                if (field(binding, "thread_id") == thread && binding.contains("handoff_cursor")) return binding.at("handoff_cursor");
+            }
+            return {{"offset", 0}, {"active", Json::object()}};
+        }
         std::ifstream input(path);
         return Json::parse(input);
     }
@@ -929,7 +1096,7 @@ private:
         const auto file = local_path(field(binding, "transcript"));
         if (!fs::exists(file)) return;
         const auto cursor_path = desktop_cursor_path(thread);
-        const bool initial = !fs::exists(cursor_path);
+        const bool initial = !fs::exists(cursor_path) && !binding.contains("handoff_cursor");
         auto cursor = desktop_cursor(thread);
         const auto wake_notice = field(cursor, "wake_notice");
         if (!wake_notice.empty()) record_wake(chat, thread, wake_notice, true);
@@ -995,7 +1162,7 @@ private:
         }
         if (changed) save(cursor_path, cursor);
         const auto pause_turn = field(cursor, "pause_turn");
-        if (pause_turn.empty()) return;
+        if (pause_turn.empty() || cursor.value("inherited_pause", false)) return;
         const auto key = "pause-" + pause_turn;
         const auto output = directory_ / (key + ".json");
         if (!fs::exists(output)) {
@@ -1506,6 +1673,7 @@ private:
         if (paused) {
             deliver_group(chat);
             cursor.erase("pause_turn");
+            cursor.erase("inherited_pause");
             cursor["last_wake"] = id;
             cursor["wake_notice"] = id;
             save(desktop_cursor_path(thread), cursor);
