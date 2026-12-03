@@ -3,7 +3,7 @@ name: CoPoster review policy
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
   issue_comment:
     types: [created]
   schedule:
@@ -37,7 +37,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
-          import time
+          import re
           from urllib.error import HTTPError
           from urllib.request import Request, urlopen
 
@@ -92,55 +92,64 @@ jobs:
               return "pending", "Waiting for the owner's approval of the latest commit."
 
 
-          def evaluate(number):
-              for attempt in range(4):
-                  pr, _ = github(f"/pulls/{number}")
-                  if pr["state"] != "open" or pr["base"]["ref"] != "main":
-                      return
-                  if pr["mergeable"] is not None:
-                      break
-                  if attempt < 3:
-                      time.sleep(2)
-              sha = pr.get("merge_commit_sha")
-              if not sha or pr["mergeable"] is not True:
-                  return
+          def open_pull_requests():
+              groups = {}
+              for pr in pages("/pulls?state=open&base=main"):
+                  groups.setdefault(pr["head"]["sha"], []).append(pr)
+              return groups
+
+
+          def snapshot(pull_requests):
+              return sorted((pr["number"], pr["draft"]) for pr in pull_requests)
+
+
+          def evaluation(pull_requests):
+              if not pull_requests:
+                  return "pending", "There is no open pull request for this commit."
+              results = [decision(pr, pages(f'/pulls/{pr["number"]}/reviews')) for pr in pull_requests]
+              # GitHub shares statuses across PRs with the same head. All of them must qualify.
+              for blocking_state in ("failure", "pending"):
+                  for state, description in results:
+                      if state == blocking_state:
+                          return state, description
+              if len(results) == 1:
+                  return results[0]
+              return "success", "All pull requests for this commit meet the review policy."
+
+
+          def publish(sha, pull_requests, state, description):
               try:
-                  merge_commit, _ = github(f"/git/commits/{sha}")
+                  status, _ = github(f"/commits/{sha}/status")
               except HTTPError as error:
-                  if error.code == 404:
+                  if error.code == 404 and not pull_requests:
                       return
                   raise
-              parents = [parent["sha"] for parent in merge_commit["parents"]]
-              if parents != [pr["base"]["sha"], pr["head"]["sha"]]:
-                  return
-              reviews = pages(f"/pulls/{number}/reviews")
-              state, description = decision(pr, reviews)
-              # Bind the result to the current GitHub-generated merge commit, never the fork's head.
-              fresh, _ = github(f"/pulls/{number}")
-              if (fresh["state"], fresh["base"]["ref"], fresh["draft"], fresh["head"]["sha"],
-                  fresh["base"]["sha"], fresh.get("merge_commit_sha")) != (
-                  "open", "main", pr["draft"], pr["head"]["sha"], pr["base"]["sha"], sha):
-                  return
-              status, _ = github(f"/commits/{sha}/status")
-              target_url = f"https://github.com/StoneTang1981/CoPoster/pull/{number}"
+              target_url = "https://github.com/StoneTang1981/CoPoster/actions/workflows/owner-review.yml"
+              if len(pull_requests) == 1:
+                  target_url = f'https://github.com/StoneTang1981/CoPoster/pull/{pull_requests[0]["number"]}'
               previous = next((item for item in status["statuses"] if item["context"] == CONTEXT), None)
+              if not previous and not pull_requests:
+                  return
               if (previous and previous["state"] == state and previous["description"] == description
                   and previous["target_url"] == target_url):
                   return
               github(f"/statuses/{sha}", {"state": state, "context": CONTEXT,
                                           "description": description, "target_url": target_url})
-              print(f"PR #{number}: {sha} {state}")
+              print(f"Head {sha}: {state}")
 
 
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
               event = json.load(event_file)
           kind = os.environ["GITHUB_EVENT_NAME"]
+          groups = open_pull_requests()
           if kind == "pull_request_target":
-              numbers = [event["pull_request"]["number"]]
-          elif kind == "issue_comment":
-              numbers = [event["issue"]["number"]]
-          else:
-              numbers = [pr["number"] for pr in pages("/pulls?state=open&base=main")]
-          for number in numbers:
-              evaluate(number)
+              old_shas = [event["pull_request"]["head"]["sha"], event.get("before", "")]
+              for sha in old_shas:
+                  if re.fullmatch(r"[a-f0-9]{40}", sha):
+                      groups.setdefault(sha, [])
+          results = {sha: evaluation(pull_requests) for sha, pull_requests in groups.items()}
+          current = open_pull_requests()
+          for sha, pull_requests in groups.items():
+              if snapshot(pull_requests) == snapshot(current.get(sha, [])):
+                  publish(sha, pull_requests, *results[sha])
           PY
