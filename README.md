@@ -30,7 +30,7 @@ cmake --build temp/build --config Release
 
 The setup script validates the bot identity, creates the local startup configuration, registers two Windows logon tasks, and opens [CoPoster Settings](http://127.0.0.1:18763/). The tasks run the native service and settings page under the current Windows account. Setup accepts explicit paths for Codex CLI and Lark CLI if they are installed outside their usual locations.
 
-For agent-assisted setup, run `.\scripts\setup-coposter.ps1 -GuideOnly`, then give the generated `temp\cpp-service\CoPoster-Setup-Agent.md` to an agent on the target device. The [setup guide template](scripts/setup-agent.md) is also available in the repository.
+For agent-assisted setup, give the agent the [setup guide](scripts/setup-agent.md). The Markdown file includes the public clone URL and Windows build commands. You can also run `.\scripts\setup-coposter.ps1 -GuideOnly` to generate a shareable copy at `temp\cpp-service\CoPoster-Setup-Agent.md`.
 
 To install the optional tray icon, copy the built `coposter-tray.exe` to `temp\cpp-service` and run `.\scripts\install-tray.ps1`. The tray opens settings and can restart the service. Windows Subsystem for Linux is not required.
 

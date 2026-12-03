@@ -2,11 +2,26 @@
 
 Use this guide when the user asks you to install CoPoster and connect a dedicated Codex conversation to Feishu. Complete and verify each step in order. Ask the user to handle sign-in, confirm their Feishu app and dedicated conversation, and send the pairing and test messages.
 
-## 1. Check the local prerequisites
+## 1. Get the source and build CoPoster
 
-- Find the repository root containing `CMakeLists.txt` and `scripts\setup-coposter.ps1`. If this guide is in `temp\cpp-service`, the repository root is two levels above it.
-- Verify Codex Desktop, the native Windows `coposter.exe`, and Lark CLI. Use the README to build CoPoster if needed. The setup script can detect the default Codex and Lark CLI installations, or accept explicit paths.
-- Preserve any existing startup configuration, group bindings, and pause states. The setup script validates existing task targets before reusing them.
+The source is the public GitHub repository [StoneTang1981/CoPoster](https://github.com/StoneTang1981/CoPoster). A fresh clone needs no GitHub account.
+
+Reuse an existing checkout if its `origin` points to that repository and it contains `CMakeLists.txt` and `scripts\setup-coposter.ps1`. If this guide was generated in `temp\cpp-service`, look two levels up first. Preserve local changes and configuration. On a new device, use PowerShell from a writable workspace where the `CoPoster` directory is available, then run:
+
+```powershell
+git clone --branch main --single-branch https://github.com/StoneTang1981/CoPoster.git CoPoster
+Set-Location .\CoPoster
+```
+
+Verify Codex Desktop and Lark CLI. To build a fresh Windows executable, check for CMake 3.20 or later and a C++20 toolchain, such as Visual Studio Build Tools with the **Desktop development with C++** workload. The commands below assume a Visual Studio generator:
+
+```powershell
+cmake -S . -B temp/build
+cmake --build temp/build --config Release
+Test-Path -LiteralPath .\temp\build\Release\coposter.exe -PathType Leaf
+```
+
+Continue when both build commands succeed and the executable exists. Use the cloned repository's README for build troubleshooting. If CoPoster is already installed, keep the existing startup configuration, group bindings, pause states, and executable when running the setup script.
 
 ## 2. Check the Feishu app
 
@@ -22,7 +37,7 @@ From the repository root, run the following using the agent's background PowerSh
 & .\scripts\setup-coposter.ps1 -NonInteractive -NoBrowser -Profile '<profile>'
 ```
 
-Provide `-Binary`, `-CodexCli`, `-LarkCli`, or `-CodexHome` if the default paths do not apply. A newly compiled executable can be supplied from `temp\build\Release\coposter.exe` using `-Binary`.
+For a fresh install built in step 1, add `-Binary .\temp\build\Release\coposter.exe`. Provide `-CodexCli`, `-LarkCli`, or `-CodexHome` if the default paths do not apply.
 
 Check `http://127.0.0.1:18763/health`. Confirm that `platform` is `windows`, `running` is `true`, and `listener_ready` is `true`. Allow a short retry window for the initial Feishu connection.
 
