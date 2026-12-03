@@ -220,6 +220,18 @@ function listBindings(s){
  $('bindings').replaceChildren(...Object.values(s.bindings||{}).map(b=>{
   const li=document.createElement('li'), job=(s.deletions||{})[b.thread_id];
   li.textContent=(b.title||b.thread_id)+' · '+b.chat_id;
+  if(b.disconnected_at){
+   li.append(' · 飞书群已解散');
+   const field=document.createElement('input'), button=document.createElement('button');
+   field.placeholder='新私有群 ID，留空创建群';field.setAttribute('aria-label','重连目标群 ID');
+   const recovery=(s.settings.reconnect||{})[b.thread_id];
+   field.value=recovery?.old_chat===b.chat_id?(recovery.chat||''):'';
+   button.textContent='手动重连';
+   button.onclick=()=>save({action:'reconnect',thread:b.thread_id,old_chat:b.chat_id,chat:field.value.trim()});
+   li.append(' ',field,' ',button);
+   if(recovery?.old_chat===b.chat_id)li.append(' · '+((s.binding_failures||{})[b.thread_id]?.message||'等待重连'));
+   return li;
+  }
   const option=document.createElement('label'), progress=document.createElement('input');
   progress.type='checkbox';progress.checked=!!(s.settings.progress_cards||{})[b.thread_id];
   progress.onchange=()=>save({action:'progress',thread:b.thread_id,enabled:progress.checked});
@@ -242,7 +254,7 @@ async function load(){
  const r=await fetch('/state');const s=await r.json();
  $('service').textContent=s.running?'运行中':'未检测到运行';
  listProjects(s.projects||[]);
- listBindings(s);
+ if(!$('bindings').contains(document.activeElement)||document.activeElement.type!=='text')listBindings(s);
  list($('handoffs'),Object.entries(s.handoff_requests||{}).map(([id,job])=>
    id+' · '+((s.handoff_results||{})[id]?.message||
      (job.destination?'等待迁移':'已预约，等待交接完成'))));
@@ -275,14 +287,14 @@ async function loadDiagnostics(){
  $('checks').replaceChildren(...bindings.map(b=>{
   const li=document.createElement('li'), check=(d.probe.groups||{})[b.thread_id];
   const recent=jobs.filter(([id,j])=>j.thread_id===b.thread_id);
-  li.textContent=(b.title||b.thread_id)+' · '+(check?(check.transcript_readable?'会话可读':'会话不可读')+
+  li.textContent=(b.title||b.thread_id)+' · '+(b.disconnected_at?'飞书群已解散':check?(check.transcript_readable?'会话可读':'会话不可读')+
     ' · '+(check.feishu_group_readable?'飞书群可读':(check.feishu_error||'飞书群读取失败'))+
     (check.paused?' · 传送暂停':''):'等待检查');
   if(b.ordinary_seen)li.append(' · 已收到普通群消息');
   else li.append(' · 普通群消息权限待实际收件确认');
   const labels={received:'已收到',queue_requested:'Codex 受理待确认',queued:'已交给 Codex',
     codex_completed:'结果待发送',feishu_accepted:'飞书已受理',verified:'飞书已回查',
-    suppressed:'已暂停丢弃',resume_consumed:'已用于恢复'};
+    suppressed:'已暂停丢弃',resume_consumed:'已用于恢复',group_disconnected:'群已解散，停止投递'};
   for(const [id,j] of recent.slice(0,3)){
    const row=document.createElement('div');
    row.textContent=(labels[j.state]||j.state)+(j.attempts?' · 失败 '+j.attempts+' 次':'');
@@ -420,6 +432,7 @@ static void settings_ui(const fs::path& config_file) {
                 response = Json{{"settings", settings}, {"bindings", bindings}, {"projects", available_projects(live_config, settings)},
                     {"handoff_requests", settings.value("handoff_requests", Json::object())},
                     {"handoff_results", read_object(control / "handoff-results.json")},
+                    {"binding_failures", read_object(control / "binding-failures.json")},
                     {"deletions", deletions}, {"running", epoch_now() - heartbeat < 20},
                     {"card_actions", live_config.value("enable_card_actions", false)}, {"private_setup", private_setup}}.dump();
             } else if (request.starts_with("GET /diagnostics HTTP/")) {
@@ -441,13 +454,21 @@ static void settings_ui(const fs::path& config_file) {
                 }
                 std::sort(recent.rbegin(), recent.rend());
                 std::set<std::string> ordinary_seen;
+                const auto routes = read_object(control / "bindings.json");
                 for (const auto& [_, path] : recent) {
                     const auto job = read_object(path);
-                    const auto thread = field(job, "thread_id");
-                    if (!bindings.contains(thread) || field(job, "state").empty()) continue;
-                    if (job.value("ordinary_group_message", false)) ordinary_seen.insert(thread);
+                    auto thread = field(job, "thread_id");
+                    const auto state = field(job, "state");
+                    if (state == "group_disconnected") {
+                        for (size_t hop = 0; !bindings.contains(thread) && hop < routes.size(); ++hop) {
+                            thread = field(routes.value(thread, Json::object()), "handoff_target");
+                            if (thread.empty()) break;
+                        }
+                    }
+                    if (!bindings.contains(thread) || state.empty()) continue;
+                    if (job.value("ordinary_group_message", false) && field(bindings.at(thread), "chat_id") == field(job, "chat_id")) ordinary_seen.insert(thread);
                     if (jobs.size() >= 200) continue;
-                    jobs[path_text(path.stem())] = {{"thread_id", thread}, {"state", field(job, "state")},
+                    jobs[path_text(path.stem())] = {{"thread_id", thread}, {"state", state},
                         {"attempts", job.value("attempts", 0)}, {"first_failure_at", job.value("first_failure_at", 0)}};
                 }
                 for (const auto& thread : ordinary_seen) bindings[thread]["ordinary_seen"] = true;
@@ -523,7 +544,8 @@ static void settings_ui(const fs::path& config_file) {
                         const auto original = read_object(control / "bindings.json").value(source, Json::object());
                         if (action == "confirm_handoff" && handoff_thread_id(destination) &&
                             field(original, "handoff_target") == destination) {
-                            response = Json{{"message", "交接已完成，原群由新会话继续使用"}}.dump();
+                            response = Json{{"message", original.contains("disconnected_at") ?
+                                "交接已完成，原群已解散，请为新会话手动重连" : "交接已完成，原群由新会话继续使用"}}.dump();
                         } else if (!bindings.contains(source)) {
                             throw std::runtime_error("原会话没有飞书群绑定");
                         } else if (action == "prepare_handoff") {
@@ -595,6 +617,9 @@ static void settings_ui(const fs::path& config_file) {
                     if (!field(read_object(control / "bindings.json").value(thread, Json::object()), "handoff_target").empty()) {
                         throw std::runtime_error("该对话的飞书群已交接给新会话");
                     }
+                    if (read_object(control / "bindings.json").value(thread, Json::object()).contains("disconnected_at")) {
+                        throw std::runtime_error("请使用该对话旁的手动重连按钮");
+                    }
                     if ((pairing.value("expires_at", std::int64_t{0}) > epoch_now() && field(pairing, "thread_id") == thread) ||
                         field(read_object(control / "private-binding.json"), "thread_id") == thread) {
                         throw std::runtime_error("该对话用于 CodexPoster 私聊");
@@ -602,6 +627,28 @@ static void settings_ui(const fs::path& config_file) {
                     settings["manual"][thread] = chat;
                     save(settings_file, settings);
                     response = Json{{"message", "绑定请求已保存，常驻服务会处理"}}.dump();
+                } else if (action == "reconnect") {
+                    const auto thread = field(data, "thread");
+                    const auto chat = field(data, "chat");
+                    const auto old_chat = field(data, "old_chat");
+                    const std::regex chat_id("oc_[A-Za-z0-9]+");
+                    if (!handoff_thread_id(thread) || !std::regex_match(old_chat, chat_id) ||
+                        (!chat.empty() && (!std::regex_match(chat, chat_id) || chat == old_chat))) {
+                        throw std::runtime_error("重连会话或群 ID 无效");
+                    }
+                    const auto binding = read_object(control / "bindings.json").value(thread, Json::object());
+                    if (!binding.contains("disconnected_at") || binding.contains("handoff_target") || field(binding, "chat_id") != old_chat) {
+                        throw std::runtime_error("该对话的绑定已变更，请刷新设置页");
+                    }
+                    if (handoff_in_progress(settings.value("handoff_requests", Json::object()).value(thread, Json::object()))) {
+                        throw std::runtime_error("交接处理中，请在新会话下重连");
+                    }
+                    const auto previous = settings.value("reconnect", Json::object()).value(thread, Json::object());
+                    if (field(previous, "old_chat") != old_chat || field(previous, "chat") != chat) {
+                        settings["reconnect"][thread] = {{"old_chat", old_chat}, {"chat", chat}};
+                        save(settings_file, settings);
+                    }
+                    response = Json{{"message", "已提交重连请求，常驻服务会在本轮结束后处理"}}.dump();
                 } else if (action == "delete_binding") {
                     const auto thread = field(data, "thread");
                     if (!std::regex_match(thread, std::regex("[0-9a-fA-F-]{36}"))) {
@@ -613,6 +660,7 @@ static void settings_ui(const fs::path& config_file) {
                     auto bindings = visible_bindings(config, control);
                     auto chat = bindings.contains(thread) ? field(bindings.at(thread), "chat_id") : "";
                     if (chat.empty()) throw std::runtime_error("会话没有绑定飞书群");
+                    if (bindings.at(thread).contains("disconnected_at")) throw std::runtime_error("飞书群已解散，请在 Codex 桌面管理该对话");
                     const auto jobs = control / "deletions";
                     fs::create_directories(jobs);
                     const auto path = jobs / (thread + ".json");

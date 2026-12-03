@@ -53,6 +53,7 @@ The direct chat has one dedicated conversation per installation. Sending `状态
 - **Progress, task control, and approvals are optional.** The settings page can enable a progress card and task control per group. `/steer <message>` and `/stop` require an App Server connection that can control the active turn. A desktop-owned turn may need to be controlled from Codex Desktop. Approval buttons apply to a single request.
 - **Group appearance is configurable.** Groups default to the `Codex：` prefix and follow the Codex conversation title. Set `prefix`, `avatar_file`, or `follow_title` in `group_appearance` or a group's `appearance` object. To use a local default avatar, place an image you can use at `assets/codex.png`. If no image is supplied, CoPoster keeps the existing avatar.
 - **Archiving preserves the group.** The settings page can permanently delete a conversation and disband its group. With `watch_desktop_deletions` enabled, the service can also disband the corresponding group after confirming a permanent deletion in Codex Desktop.
+- **Disbanding a group in Feishu disconnects its route.** CoPoster stops delivery and keeps undelivered work in local diagnostics. The Codex conversation and work already submitted to Codex remain available. In CoPoster settings, use **手动重连** (Reconnect) beside the disconnected conversation. Enter an eligible private group ID or leave the field blank to create a new private group. The private status card also shows disconnected conversations. Reconnection preserves pause state and starts with new messages. Project auto-creation does not recreate a disbanded group.
 
 ## Reuse a group after a Codex handoff
 
@@ -69,6 +70,8 @@ After the official handoff reports success, submit the old and new IDs. An agent
 ```
 
 The service checks the new conversation's lineage and both Codex records, waits for the old message queue to clear, then moves the same Feishu group to the new conversation. The group history and pause state carry over. Earlier desktop answers are skipped. Permanently deleting the old Codex conversation cannot disband the transferred group.
+
+If the original group has already been disbanded, the handoff carries the disconnected status to the new conversation. Reconnect from the new conversation's settings entry when ready.
 
 Use `-Action Cancel -SourceThread '<old-id>'` if the handoff fails or is abandoned. An unconfirmed reservation expires after 15 minutes. Codex's local fork metadata also appears on ordinary forks, so handoffs performed outside this workflow need an explicit confirmation. Submit it before the new conversation gets a separate group.
 
