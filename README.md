@@ -1,0 +1,61 @@
+# CoPoster
+
+CoPoster is a Windows-native C++ bridge between Codex Desktop and Feishu. It routes messages from a private Feishu group to its bound Codex conversation and sends the completed turn's final answer back to the same group. A direct chat with the CoPoster bot can also be bound to one dedicated Codex conversation.
+
+## Requirements
+
+- Windows, Codex Desktop, and Lark CLI.
+- CMake 3.20 or later and a C++20 compiler. CMake uses a system installation of nlohmann/json or downloads it at configure time.
+- A Feishu custom app with bot capability enabled and a matching local Lark CLI profile. Publish the `im.message.receive_v1` long-connection subscription and the permissions for the features you plan to use.
+
+| Feature | Feishu configuration |
+| --- | --- |
+| Direct messages to the bot | `im:message.p2p_msg:readonly` |
+| Ordinary group messages without an @mention | `im:message.group_msg` |
+| Sending and verifying replies | Bot message send and message read permissions |
+| Images and files | Message resource access |
+| Refreshing the status card and responding to approvals | `card.action.trigger` callback and `enable_card_actions` in the local configuration |
+| Adding the status card to the chat's Pin list | `im:message.pins:write_only` |
+| Creating, updating, or disbanding groups | The corresponding chat permissions. Disbanding a group owned by the user also requires `im:chat:operate_as_owner`. |
+
+## Build and set up
+
+Run from the repository root in PowerShell. This example uses a Visual Studio generator.
+
+```powershell
+cmake -S . -B temp/build
+cmake --build temp/build --config Release
+.\scripts\setup-coposter.ps1 -Binary .\temp\build\Release\coposter.exe
+```
+
+The setup script validates the bot identity, creates the local startup configuration, registers two Windows logon tasks, and opens [CoPoster Settings](http://127.0.0.1:18763/). The tasks run the native service and settings page under the current Windows account. Setup accepts explicit paths for Codex CLI and Lark CLI if they are installed outside their usual locations.
+
+For agent-assisted setup, run `.\scripts\setup-coposter.ps1 -GuideOnly`, then give the generated `temp\cpp-service\CoPoster-Setup-Agent.md` to an agent on the target device. The [setup guide template](scripts/setup-agent.md) is also available in the repository.
+
+To install the optional tray icon, copy the built `coposter-tray.exe` to `temp\cpp-service` and run `.\scripts\install-tray.ps1`. The tray opens settings and can restart the service. Windows Subsystem for Linux is not required.
+
+## Bind a direct chat
+
+1. Open **飞书私聊设置** (Feishu Direct Chat) in settings. Enter the ID of a local Codex conversation that has no Feishu group binding. For a new conversation, complete one turn in Codex Desktop first.
+2. Generate the binding command and send it to the bot in a Feishu direct chat within 15 minutes.
+3. After the bot confirms the binding, send a regular message. Settings reports successful verification once the actual Codex reply is read back from Feishu.
+
+The direct chat has one dedicated conversation per installation. Sending `状态` (status) creates or refreshes a single overview card for all bindings, with conversation details collapsed by default. With card callbacks enabled, the **刷新** (Refresh) button updates the same message. CoPoster attempts to add the card to the chat's Pin list. After Feishu's 14-day card update window expires, send `状态` again to replace the card.
+
+## Bind and use private groups
+
+- **Manual binding is the default.** Use settings to create a private group or select an existing private group containing the configured user and the bot.
+- **Automatic group creation is opt-in per Codex project.** The first eligible desktop answer after activation creates a group for that conversation. Existing groups are reused, Git worktrees are mapped to their project, and historical replies are skipped.
+- **Desktop takeover pauses group delivery.** A desktop input pauses output to the group and sends a notice. The first regular Feishu message after a pause resumes delivery. The next message goes to Codex. `状态`, `/help`, `帮助`, and `命令` are read-only while paused.
+- **Screenshots and files are supported.** CoPoster sends screenshots to Codex as images and supplies local paths for downloaded files. Each message can contain up to eight attachments, with a 25 MiB limit per attachment.
+- **Progress, task control, and approvals are optional.** The settings page can enable a progress card and task control per group. `/steer <message>` and `/stop` require an App Server connection that can control the active turn. A desktop-owned turn may need to be controlled from Codex Desktop. Approval buttons apply to a single request.
+- **Group appearance is configurable.** Groups default to the `Codex：` prefix and follow the Codex conversation title. Set `prefix`, `avatar_file`, or `follow_title` in `group_appearance` or a group's `appearance` object. To use a local default avatar, place an image you can use at `assets/codex.png`. If no image is supplied, CoPoster keeps the existing avatar.
+- **Archiving preserves the group.** The settings page can permanently delete a conversation and disband its group. With `watch_desktop_deletions` enabled, the service can also disband the corresponding group after confirming a permanent deletion in Codex Desktop.
+
+## Local configuration
+
+The setup script creates `temp\cpp-service\config.windows.json`. The service and settings use the same configuration. The principal fields are `profile`, `lark_cli`, `codex_cli`, `allowed_sender`, `sessions_directory`, `control_directory`, `state_directory`, and `groups`. Lark CLI manages its own credentials.
+
+Message records and diagnostics are stored locally. CoPoster deduplicates by Feishu message ID and checks Codex's queue or history before retrying a submission with an uncertain outcome. In settings, **运行诊断** (Run Diagnostics) shows recent delivery status and can retry eligible failures.
+
+CoPoster is an independent project.

@@ -1,0 +1,11 @@
+/.codex/
+/temp/
+/build/
+/out/
+/assets/codex.png
+/.env
+/.env.*
+/config*.json
+*.user
+*.log
+__pycache__/
