@@ -812,8 +812,14 @@ private:
             const auto pairing = read_object(control / "private-setup.json");
             for (const auto& entry : fs::recursive_directory_iterator(sessions, fs::directory_options::skip_permission_denied)) {
                 if (entry.path().extension() != ".jsonl" || !entry.is_regular_file()) continue;
+#ifdef _MSC_VER
+                // MSVC's file clock converts through UTC rather than providing to_sys.
+                const auto modified = std::chrono::clock_cast<std::chrono::system_clock>(entry.last_write_time());
+#else
+                const auto modified = fs::file_time_type::clock::to_sys(entry.last_write_time());
+#endif
                 const auto age = std::chrono::duration_cast<std::chrono::seconds>(
-                    fs::file_time_type::clock::to_sys(entry.last_write_time()).time_since_epoch()).count();
+                    modified.time_since_epoch()).count();
                 if (manual.empty() && age < earliest) continue;
                 std::ifstream log(entry.path());
                 std::string first;
