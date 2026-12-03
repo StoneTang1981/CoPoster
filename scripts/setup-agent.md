@@ -13,15 +13,17 @@ git clone --branch main --single-branch https://github.com/StoneTang1981/CoPoste
 Set-Location .\CoPoster
 ```
 
-Verify Codex Desktop and Lark CLI. To build a fresh Windows executable, check for CMake 3.20 or later and a C++20 toolchain, such as Visual Studio Build Tools with the **Desktop development with C++** workload. The commands below assume a Visual Studio generator:
+Verify Codex Desktop and Lark CLI. For a fresh build on x64 Windows, use native MinGW-w64 (MSYS2 UCRT64). Run the build script as the current Windows user. It downloads a verified MSYS2 archive into a user-writable directory, installs GCC, CMake, and Ninja there, and builds the Windows executables. This route uses neither WSL nor the Visual Studio installer. If the default toolchain path contains spaces, pass `-ToolchainDirectory` with a writable path without spaces.
 
 ```powershell
-cmake -S . -B temp/build
-cmake --build temp/build --config Release
-Test-Path -LiteralPath .\temp\build\Release\coposter.exe -PathType Leaf
+& .\scripts\build-windows.ps1
+$binary = '.\temp\build-mingw\coposter.exe'
+if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Build output missing: $binary" }
 ```
 
-Continue when both build commands succeed and the executable exists. Use the cloned repository's README for build troubleshooting. If CoPoster is already installed, keep the existing startup configuration, group bindings, pause states, and executable when running the setup script.
+Continue when the build succeeds and the executable exists. For the MSVC alternative, use an existing Visual Studio installation with the **Desktop development with C++** workload and CMake on PATH. Run `& .\scripts\build-windows.ps1 -Toolchain MSVC` and use `temp\build\Release\coposter.exe`. Installing Visual Studio Build Tools may require a Windows administrator.
+
+If CoPoster is already installed, keep its startup configuration, group bindings, pause states, and running executable. Use the installed executable to continue setup. Replace a running installation only when the user requests an upgrade.
 
 ## 2. Check the Feishu app
 
@@ -31,13 +33,13 @@ Continue when both build commands succeed and the executable exists. Use the clo
 
 ## 3. Start CoPoster
 
-From the repository root, run the following using the agent's background PowerShell tool. Substitute the user's Lark CLI profile.
+From the repository root, run the following using the agent's background PowerShell tool as the current Windows user. Substitute the user's Lark CLI profile. Setup registers logon tasks for that user. If Task Scheduler cannot start them immediately, setup starts the programs in the current user session. If local policy denies task registration, report that error to the user.
 
 ```powershell
-& .\scripts\setup-coposter.ps1 -NonInteractive -NoBrowser -Profile '<profile>'
+& .\scripts\setup-coposter.ps1 -NonInteractive -NoBrowser -Profile '<profile>' -Binary $binary
 ```
 
-For a fresh install built in step 1, add `-Binary .\temp\build\Release\coposter.exe`. Provide `-CodexCli`, `-LarkCli`, or `-CodexHome` if the default paths do not apply.
+Provide `-CodexCli`, `-LarkCli`, or `-CodexHome` if the default paths do not apply.
 
 Check `http://127.0.0.1:18763/health`. Confirm that `platform` is `windows`, `running` is `true`, and `listener_ready` is `true`. Allow a short retry window for the initial Feishu connection.
 
