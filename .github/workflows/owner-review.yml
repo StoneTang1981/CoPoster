@@ -1,0 +1,146 @@
+name: CoPoster review policy
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  evaluate:
+    if: >-
+      github.repository == 'StoneTang1981/CoPoster' &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request &&
+        github.event.comment.user.id == 268565952 &&
+        github.event.comment.body == '/refresh-review'))
+    concurrency:
+      group: coposter-owner-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # No checkout or execution of pull request code. This script runs from the base branch.
+      - name: Verify current pull request approvals
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          OWNER_ID = 268565952
+          REPO = "/repos/StoneTang1981/CoPoster"
+          CONTEXT = "coposter/owner-review"
+
+
+          def github(path, payload=None):
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              data = None if payload is None else json.dumps(payload).encode()
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              with urlopen(Request("https://api.github.com" + REPO + path, data=data, headers=headers), timeout=20) as response:
+                  result = json.load(response)
+                  return result, "rel=\"next\"" in response.headers.get("Link", "")
+
+
+          def pages(path):
+              page = 1
+              separator = "&" if "?" in path else "?"
+              while True:
+                  items, more = github(f"{path}{separator}per_page=100&page={page}")
+                  yield from items
+                  if not more:
+                      return
+                  page += 1
+
+
+          def decision(pr, reviews):
+              if pr["draft"]:
+                  return "pending", "The pull request is a draft."
+              head_repository = pr["head"]["repo"]
+              if not head_repository:
+                  return "failure", "The source repository is unavailable."
+              if pr["user"]["id"] == OWNER_ID and head_repository["owner"]["id"] == OWNER_ID:
+                  return "success", "Owner pull request. Ready for manual merge."
+              if not head_repository["fork"] or head_repository["id"] == pr["base"]["repo"]["id"]:
+                  return "failure", "Contributions must come from a fork."
+              reviews = [
+                  review for review in reviews
+                  if (review.get("user") or {}).get("id") == OWNER_ID
+                  and review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+              ]
+              latest = max(reviews, key=lambda review: (review.get("submitted_at") or "", review["id"]), default=None)
+              if latest and latest["state"] == "APPROVED" and latest["commit_id"] == pr["head"]["sha"]:
+                  return "success", "The owner approved the latest commit. Ready for manual merge."
+              return "pending", "Waiting for the owner's approval of the latest commit."
+
+
+          def evaluate(number):
+              for attempt in range(4):
+                  pr, _ = github(f"/pulls/{number}")
+                  if pr["state"] != "open" or pr["base"]["ref"] != "main":
+                      return
+                  if pr["mergeable"] is not None:
+                      break
+                  if attempt < 3:
+                      time.sleep(2)
+              sha = pr.get("merge_commit_sha")
+              if not sha or pr["mergeable"] is not True:
+                  return
+              try:
+                  merge_commit, _ = github(f"/git/commits/{sha}")
+              except HTTPError as error:
+                  if error.code == 404:
+                      return
+                  raise
+              parents = [parent["sha"] for parent in merge_commit["parents"]]
+              if parents != [pr["base"]["sha"], pr["head"]["sha"]]:
+                  return
+              reviews = pages(f"/pulls/{number}/reviews")
+              state, description = decision(pr, reviews)
+              # Bind the result to the current GitHub-generated merge commit, never the fork's head.
+              fresh, _ = github(f"/pulls/{number}")
+              if (fresh["state"], fresh["base"]["ref"], fresh["draft"], fresh["head"]["sha"],
+                  fresh["base"]["sha"], fresh.get("merge_commit_sha")) != (
+                  "open", "main", pr["draft"], pr["head"]["sha"], pr["base"]["sha"], sha):
+                  return
+              status, _ = github(f"/commits/{sha}/status")
+              target_url = f"https://github.com/StoneTang1981/CoPoster/pull/{number}"
+              previous = next((item for item in status["statuses"] if item["context"] == CONTEXT), None)
+              if (previous and previous["state"] == state and previous["description"] == description
+                  and previous["target_url"] == target_url):
+                  return
+              github(f"/statuses/{sha}", {"state": state, "context": CONTEXT,
+                                          "description": description, "target_url": target_url})
+              print(f"PR #{number}: {sha} {state}")
+
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+              event = json.load(event_file)
+          kind = os.environ["GITHUB_EVENT_NAME"]
+          if kind == "pull_request_target":
+              numbers = [event["pull_request"]["number"]]
+          elif kind == "issue_comment":
+              numbers = [event["issue"]["number"]]
+          else:
+              numbers = [pr["number"] for pr in pages("/pulls?state=open&base=main")]
+          for number in numbers:
+              evaluate(number)
+          PY
