@@ -60,7 +60,7 @@ static void redirect_task_logs(const fs::path& config, const std::string& kind) 
 
 class Process {
 public:
-    explicit Process(std::vector<std::string> arguments, bool writable = false) {
+    explicit Process(std::vector<std::string> arguments, bool writable = false, bool capture_errors = false) {
         SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
         HANDLE read_handle = nullptr, write_handle = nullptr;
         if (!CreatePipe(&read_handle, &write_handle, &attributes, 0)) error("Cannot open process output pipe");
@@ -80,7 +80,8 @@ public:
         }
         HANDLE duplicate = nullptr;
         WinHandle stderr_child;
-        if (DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(),
+        const auto error_handle = capture_errors ? output_child.get() : GetStdHandle(STD_ERROR_HANDLE);
+        if (DuplicateHandle(GetCurrentProcess(), error_handle, GetCurrentProcess(),
                             &duplicate, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
             stderr_child.reset(duplicate);
         } else {

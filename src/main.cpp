@@ -84,7 +84,7 @@ static std::string process_path(const fs::path& path, const std::string& executa
 #else
 class Process {
 public:
-    explicit Process(std::vector<std::string> arguments, bool writable = false) {
+    explicit Process(std::vector<std::string> arguments, bool writable = false, bool capture_errors = false) {
         int descriptors[2];
         if (pipe(descriptors) != 0) throw std::runtime_error("Cannot open process pipe");
         int input[2]{-1, -1};
@@ -96,6 +96,7 @@ public:
         posix_spawn_file_actions_t actions;
         posix_spawn_file_actions_init(&actions);
         posix_spawn_file_actions_adddup2(&actions, descriptors[1], STDOUT_FILENO);
+        if (capture_errors) posix_spawn_file_actions_adddup2(&actions, descriptors[1], STDERR_FILENO);
         posix_spawn_file_actions_addclose(&actions, descriptors[0]);
         posix_spawn_file_actions_addclose(&actions, descriptors[1]);
         if (writable) {
@@ -159,8 +160,16 @@ private:
 };
 #endif
 
+class ExternalError : public std::runtime_error {
+public:
+    ExternalError(std::string code, const std::string& message)
+        : std::runtime_error("External operation rejected " + code + " " + message), code(std::move(code)) {}
+    std::string code;
+};
+
 static std::string run(std::vector<std::string> arguments) {
-    Process process(std::move(arguments));
+    // One-shot Lark commands emit structured API failures on stderr.
+    Process process(std::move(arguments), false, true);
     std::string line, output;
     while (process.read(line)) output += line;
     if (process.finish() != 0) {
@@ -168,7 +177,7 @@ static std::string run(std::vector<std::string> arguments) {
         if (result.is_object() && result.contains("error") && result.at("error").is_object()) {
             const auto& error = result.at("error");
             const auto code = error.contains("code") ? error.at("code").dump() : "";
-            throw std::runtime_error("External operation rejected " + code + " " + error.value("message", std::string{}));
+            throw ExternalError(code, error.value("message", std::string{}));
         }
         throw std::runtime_error("External command returned a failure");
     }
@@ -498,12 +507,14 @@ public:
             auto& groups = config_["groups"];
             for (auto item = groups.begin(); item != groups.end();) {
                 const auto saved = existing.value(field(item.value(), "thread_id"), Json::object());
-                if (!field(saved, "handoff_target").empty()) item = groups.erase(item);
+                if (!saved.empty() && (saved.contains("handoff_target") || saved.contains("disconnected_at") ||
+                    field(saved, "chat_id") != item.key())) item = groups.erase(item);
                 else ++item;
             }
             for (const auto& [thread, binding] : existing.items()) {
                 const auto chat = field(binding, "chat_id");
-                if (!chat.empty() && field(binding, "handoff_target").empty() && !groups.contains(chat)) groups[chat] = binding;
+                if (!chat.empty() && !binding.contains("handoff_target") && !binding.contains("disconnected_at") &&
+                    !groups.contains(chat)) groups[chat] = binding;
             }
             for (auto item = groups.begin(); item != groups.end();) {
                 const auto job = read_object(control / "deletions" / (field(item.value(), "thread_id") + ".json"));
@@ -609,6 +620,7 @@ public:
         return stopping;
     }
     void sync_groups() {
+        std::lock_guard lock(mutex_);
         const auto defaults = config_.value("group_appearance", Json::object());
         const auto path = directory_ / "group-appearance.json";
         Json state = Json::object();
@@ -617,13 +629,14 @@ public:
             state = Json::parse(file);
         }
         std::unique_ptr<Codex> titles;
-        for (const auto& [chat, binding] : config_.at("groups").items()) {
+        const auto groups = config_.at("groups");
+        for (const auto& [chat, binding] : groups.items()) {
             try {
                 auto appearance = defaults;
                 appearance.update(binding.value("appearance", Json::object()));
-                if (!appearance.value("managed", true)) continue;
                 const auto endpoint = "/open-apis/im/v1/chats/" + chat;
-                const auto current = feishu({"api", "GET", endpoint});
+                const auto current = group_info(chat);
+                if (detach_dissolved(chat, current) || !appearance.value("managed", true)) continue;
                 if (field(current, "chat_type") != "private") throw std::runtime_error("Group is no longer private");
                 Json changes = Json::object();
                 auto title = appearance.value("fixed_title", std::string{});
@@ -668,6 +681,52 @@ public:
         }
     }
 private:
+    static constexpr std::string_view dissolved_chat_code = "232009";
+    static constexpr std::string_view outside_chat_code = "230002";
+    Json group_info(const std::string& chat) const {
+        try {
+            return feishu({"api", "GET", "/open-apis/im/v1/chats/" + chat});
+        } catch (const ExternalError& error) {
+            if (error.code == dissolved_chat_code) return {{"chat_status", "dissolved"}};
+            throw;
+        }
+    }
+    void stop_group_jobs(const std::string& chat, const std::string& thread) {
+        for (const auto& entry : fs::directory_iterator(directory_)) {
+            if (entry.path().extension() != ".json") continue;
+            auto job = read_object(entry.path());
+            if (field(job, "chat_id") != chat || field(job, "thread_id") != thread) continue;
+            const auto phase = field(job, "state");
+            if (phase == "received" || phase == "queued" || phase == "queue_requested" || phase == "control_requested" ||
+                phase == "codex_completed" || phase == "feishu_accepted") {
+                job["disconnected_stage"] = phase;
+                job["state"] = "group_disconnected";
+                job.erase("retry_at");
+            } else if (!job.contains("progress_retry_at")) continue;
+            job.erase("progress_retry_at");
+            save(entry.path(), job);
+        }
+    }
+    bool detach_dissolved(const std::string& chat, const Json& info) {
+        if (field(info, "chat_status") != "dissolved") return false;
+        auto& groups = config_.at("groups");
+        if (!groups.contains(chat)) return true;
+        const auto control = local_path(field(config_, "control_directory"));
+        if (control.empty()) throw std::runtime_error("Group recovery requires a control directory");
+        auto binding = groups.at(chat);
+        const auto thread = field(binding, "thread_id");
+        binding["chat_id"] = chat;
+        binding["paused_turn"] = field(desktop_cursor(thread), "pause_turn");
+        binding["disconnected_at"] = epoch_now();
+        auto saved = read_object(control / "bindings.json");
+        stop_group_jobs(chat, thread);
+        saved[thread] = std::move(binding);
+        save(control / "bindings.json", saved);
+        groups.erase(chat);
+        std::erase_if(approvals_, [&](const auto& entry) { return entry.second.chat == chat; });
+        std::cout << "GROUP_DISCONNECTED " << thread << ' ' << chat << std::endl;
+        return true;
+    }
     bool routing_held(const std::string& thread) const {
         const auto control = local_path(field(config_, "control_directory"));
         return !control.empty() && !thread.empty() &&
@@ -723,13 +782,17 @@ private:
         }
         const auto binding_file = control / "bindings.json";
         auto saved = read_object(binding_file);
-        if (field(saved.value(source, Json::object()), "handoff_target") == destination) return "已迁移，原群由新会话继续使用";
+        const auto original = saved.value(source, Json::object());
+        if (field(original, "handoff_target") == destination) {
+            if (original.contains("disconnected_at")) return "交接已完成，原群已解散，请为新会话手动重连";
+            return "已迁移，原群由新会话继续使用";
+        }
         auto& groups = config_.at("groups");
         const auto old = std::find_if(groups.begin(), groups.end(), [&](const auto& binding) {
             return field(binding, "thread_id") == source;
         });
-        if (old == groups.end()) throw std::runtime_error("原会话没有可迁移的群");
-        const auto chat = old.key();
+        if (old == groups.end() && !original.contains("disconnected_at")) throw std::runtime_error("原会话没有可迁移的群");
+        const auto chat = old == groups.end() ? field(original, "chat_id") : old.key();
         if (!std::regex_match(chat, std::regex("oc_[A-Za-z0-9_]+"))) throw std::runtime_error("原飞书群 ID 无效");
         const auto pairing = read_object(control / "private-setup.json");
         if (saved.contains(destination) ||
@@ -741,7 +804,19 @@ private:
         if (fs::exists(control / "deletions" / (source + ".json")) ||
             fs::exists(control / "deletions" / (destination + ".json")) ||
             routing_held(source) || routing_held(destination)) throw std::runtime_error("会话存在删除或路由限制");
-        if (!handoff_delivery_idle(source)) return "等待原会话消息处理完成";
+        auto next = old == groups.end() ? original : old.value();
+        if (!next.contains("disconnected_at")) {
+            const auto group = group_info(chat);
+            if (detach_dissolved(chat, group)) {
+                saved = read_object(binding_file);
+                next = saved.at(source);
+            } else if (field(group, "chat_type") != "private" || field(group, "owner_id") != field(config_, "allowed_sender") ||
+                field(group, "user_count") != "1" || field(group, "bot_count") != "1") {
+                throw std::runtime_error("原飞书群已经不符合私有群绑定条件");
+            }
+        }
+        const bool disconnected = next.contains("disconnected_at");
+        if (!disconnected && !handoff_delivery_idle(source)) return "等待原会话消息处理完成";
 
         const auto sessions = local_path(field(config_, "sessions_directory"));
         const auto archived = sessions.parent_path() / "archived_sessions";
@@ -759,28 +834,23 @@ private:
             throw std::runtime_error("新会话记录与确认的交接来源不符");
         }
         const auto offset = fs::file_size(target_file);
-        const auto source_turn = current_turn(original_file);
-        const auto target_turn = current_turn(target_file);
-        if ((source_turn && !source_turn->empty()) || (target_turn && !target_turn->empty())) return "等待新旧会话结束执行";
-        log.clear();
-        log.seekg(static_cast<std::streamoff>(offset) - 1);
-        if (log.get() != '\n') return "等待新会话记录写入完毕";
-
         Codex codex(field(config_, "codex_cli"));
         if (!codex.persisted_threads(Json::array({source}), true).contains(source) ||
             !codex.persisted_threads(Json::array({destination}), false).contains(destination)) {
             return "等待 Codex 确认旧会话归档及新会话生效";
         }
         const auto destination_thread = codex.snapshot(destination);
-        const auto destination_status = field(destination_thread.value("status", Json::object()), "type");
-        if (destination_status != "idle" && destination_status != "notLoaded") return "等待新会话进入空闲";
-        if (!codex.queue_empty(source)) return "等待原 Codex 队列清空";
-        const auto group = feishu({"api", "GET", "/open-apis/im/v1/chats/" + chat});
-        if (field(group, "chat_type") != "private" || field(group, "owner_id") != field(config_, "allowed_sender") ||
-            field(group, "user_count") != "1" || field(group, "bot_count") != "1") {
-            throw std::runtime_error("原飞书群已经不符合私有群绑定条件");
+        if (!disconnected) {
+            const auto source_turn = current_turn(original_file);
+            const auto target_turn = current_turn(target_file);
+            if ((source_turn && !source_turn->empty()) || (target_turn && !target_turn->empty())) return "等待新旧会话结束执行";
+            const auto status = field(destination_thread.value("status", Json::object()), "type");
+            if (status != "idle" && status != "notLoaded") return "等待新会话进入空闲";
+            if (!codex.queue_empty(source)) return "等待原 Codex 队列清空";
+            log.clear();
+            log.seekg(static_cast<std::streamoff>(offset) - 1);
+            if (log.get() != '\n') return "等待新会话记录写入完毕";
         }
-        auto next = old.value();
         next["thread_id"] = destination;
         next["chat_id"] = chat;
         next["transcript"] = path_text(target_file);
@@ -791,16 +861,19 @@ private:
         if (!title.empty()) next["title"] = title;
         const auto requests = read_object(control / "settings.json").value("handoff_requests", Json::object());
         if (requests.value(source, Json::object()) != request || fs::exists(control / "deletions" / (source + ".json")) ||
-            fs::file_size(target_file) != offset) return "交接请求或会话记录已更新，等待重新检查";
+            (!disconnected && fs::file_size(target_file) != offset)) return "交接请求或会话记录已更新，等待重新检查";
 
         Json cursor{{"offset", offset}, {"active", Json::object()}};
-        const auto pause = field(desktop_cursor(source), "pause_turn");
+        const auto pause = disconnected ? field(next, "paused_turn") : field(desktop_cursor(source), "pause_turn");
         if (!pause.empty()) cursor.update(Json{{"pause_turn", pause}, {"inherited_pause", true}});
+        next.erase("cursor_route");
         next["handoff_cursor"] = std::move(cursor);
         // Publish the route, initial cursor and old-route tombstone in one atomic write.
         saved[source] = {{"thread_id", source}, {"chat_id", chat}, {"handoff_target", destination}};
+        if (disconnected) saved[source]["disconnected_at"] = next.at("disconnected_at");
         saved[destination] = next;
         save(binding_file, saved);
+        if (disconnected) return "交接已完成，原群已解散，请为新会话手动重连";
         groups[chat] = std::move(next);
         std::cout << "GROUP_HANDOFF " << source << ' ' << destination << ' ' << chat << std::endl;
         return "已迁移，原群由新会话继续使用";
@@ -919,10 +992,15 @@ private:
                     (!groups.contains(chat) || field(groups.at(chat), "thread_id") != thread)) {
                     throw std::runtime_error("会话与群的绑定已经变更");
                 }
-                const auto group = feishu({"api", "GET", endpoint});
-                if (field(group, "chat_type") != "private" ||
+                const auto group = group_info(chat);
+                const bool already_dissolved = field(group, "chat_status") == "dissolved";
+                if (already_dissolved && !job.value("codex_deleted", false)) {
+                    detach_dissolved(chat, group);
+                    throw std::runtime_error("飞书群已经解散");
+                }
+                if (!already_dissolved && (field(group, "chat_type") != "private" ||
                     field(group, "owner_id") != field(config_, "allowed_sender") ||
-                    field(group, "user_count") != "1" || field(group, "bot_count") != "1") {
+                    field(group, "user_count") != "1" || field(group, "bot_count") != "1")) {
                     throw std::runtime_error("群已经不符合原有私有绑定条件");
                 }
                 if (!job.value("codex_deleted", false)) {
@@ -935,7 +1013,7 @@ private:
                     save(entry.path(), job);
                 }
                 groups.erase(chat);
-                feishu({"api", "DELETE", endpoint});
+                if (!already_dissolved) feishu({"api", "DELETE", endpoint});
                 job["status"] = "finished";
                 job["completed_at"] = epoch_now();
                 save(entry.path(), job);
@@ -960,8 +1038,9 @@ private:
             const auto settings = read_object(control / "settings.json");
             const auto automatic = automatic_projects(settings);
             const auto manual = settings.value("manual", Json::object());
+            const auto reconnect = settings.value("reconnect", Json::object());
             const auto handoffs = settings.value("handoff_requests", Json::object());
-            if (automatic.empty() && manual.empty()) return;
+            if (automatic.empty() && manual.empty() && reconnect.empty()) return;
             const auto desktop = read_object(sessions.parent_path() / ".codex-global-state.json");
             std::int64_t earliest = epoch_now();
             for (const auto& [project, start] : automatic.items()) earliest = std::min(earliest, start.get<std::int64_t>());
@@ -979,7 +1058,7 @@ private:
 #endif
                 const auto age = std::chrono::duration_cast<std::chrono::seconds>(
                     modified.time_since_epoch()).count();
-                if (manual.empty() && age < earliest) continue;
+                if (manual.empty() && reconnect.empty() && age < earliest) continue;
                 std::ifstream log(entry.path());
                 std::string first;
                 std::getline(log, first);
@@ -987,15 +1066,21 @@ private:
                 if (!row.is_object() || !row.contains("payload")) continue;
                 const auto& meta = row.at("payload");
                 const auto thread = field(meta, "id");
-                if (thread.empty() || field(meta, "cwd").empty() || bindings.contains(thread) || routing_held(thread)) continue;
+                if (thread.empty() || field(meta, "cwd").empty() || routing_held(thread)) continue;
+                const auto previous = bindings.value(thread, Json::object());
+                const auto recovery = reconnect.value(thread, Json::object());
+                const bool reconnecting = previous.contains("disconnected_at") && !previous.contains("handoff_target") &&
+                    field(recovery, "old_chat") == field(previous, "chat_id") && !field(recovery, "old_chat").empty();
+                if (bindings.contains(thread) && !reconnecting) continue;
                 const auto reservation = handoffs.value(field(meta, "forked_from_id"), Json::object());
-                if (handoff_reserved(handoffs, thread) || (field(reservation, "destination").empty() &&
-                    reservation.value("expires_at", std::int64_t{0}) > epoch_now())) continue;
+                if (!reconnecting && (handoff_reserved(handoffs, thread) || (field(reservation, "destination").empty() &&
+                    reservation.value("expires_at", std::int64_t{0}) > epoch_now()))) continue;
+                if (reconnecting && handoff_in_progress(handoffs.value(thread, Json::object()))) continue;
                 if (thread == field(private_route, "thread_id") ||
                     (pairing.value("expires_at", std::int64_t{0}) > epoch_now() && thread == field(pairing, "thread_id"))) continue;
                 const auto& groups = config_.at("groups");
                 if (std::any_of(groups.begin(), groups.end(), [&](const auto& b) { return field(b, "thread_id") == thread; })) continue;
-                const bool requested = manual.contains(thread);
+                const bool requested = reconnecting || manual.contains(thread);
                 const auto project = requested ? "" : owning_project(meta, desktop, automatic);
                 if (!requested && (!automatic.contains(project) || age < earliest)) continue;
                 const auto since = requested ? 0 : automatic.at(project).get<std::int64_t>();
@@ -1006,23 +1091,45 @@ private:
                     Codex codex(field(config_, "codex_cli"));
                     const auto title = codex.read(thread);
                     if (title.empty()) continue;
-                    auto chat = requested && manual.at(thread).is_string() ? manual.at(thread).get<std::string>() : "";
+                    const auto configured_chat = manual.value(thread, Json());
+                    auto chat = reconnecting ? field(recovery, "chat") :
+                        (configured_chat.is_string() ? configured_chat.get<std::string>() : "");
                     const auto owner = field(config_, "allowed_sender");
+                    const auto offset = reconnecting ? fs::file_size(entry.path()) : 0;
+                    if (reconnecting) {
+                        const auto turn = current_turn(entry.path());
+                        if (!turn || !turn->empty()) continue;
+                        log.clear();
+                        log.seekg(static_cast<std::streamoff>(offset) - 1);
+                        if (log.get() != '\n') continue;
+                    }
                     if (chat.empty()) {
                         const auto appearance = config_.value("group_appearance", Json::object());
-                        const auto params = Json{{"set_bot_manager", true}, {"user_id_type", "open_id"}, {"uuid", "co-" + thread}};
+                        const auto key = reconnecting ? "co-r-" + field(recovery, "old_chat") : "co-" + thread;
+                        const auto params = Json{{"set_bot_manager", true}, {"user_id_type", "open_id"}, {"uuid", key}};
                         const auto group = Json{{"name", limit_group_name(appearance.value("prefix", std::string("Codex：")) + title)},
                             {"owner_id", owner}, {"user_id_list", Json::array({owner})}, {"chat_type", "private"}, {"chat_mode", "group"}};
                         chat = field(feishu({"api", "POST", "/open-apis/im/v1/chats", "--params", params.dump(), "--data", group.dump()}), "chat_id");
                     }
                     if (chat.empty() || groups.contains(chat)) throw std::runtime_error("群已绑定或创建失败");
-                    const auto info = feishu({"api", "GET", "/open-apis/im/v1/chats/" + chat});
-                    if (field(info, "chat_type") != "private" || field(info, "owner_id") != owner ||
+                    const auto info = group_info(chat);
+                    if (field(info, "chat_status") == "dissolved" || field(info, "chat_type") != "private" || field(info, "owner_id") != owner ||
                         info.value("user_count", std::string{}) != "1" || info.value("bot_count", std::string{}) != "1") {
                         throw std::runtime_error("群成员或群主不符合私有绑定要求");
                     }
-                    Json binding{{"thread_id", thread}, {"chat_id", chat}, {"title", title},
-                        {"transcript", path_text(entry.path())}, {"recorded_cwd", meta["cwd"]}, {"auto_since", since}};
+                    auto binding = reconnecting ? previous : Json::object();
+                    binding.update(Json{{"thread_id", thread}, {"chat_id", chat}, {"title", title},
+                        {"transcript", path_text(entry.path())}, {"recorded_cwd", meta["cwd"]}, {"auto_since", since}});
+                    if (reconnecting) {
+                        if (fs::file_size(entry.path()) != offset) continue;
+                        auto cursor = Json{{"offset", offset}, {"active", Json::object()}};
+                        const auto pause = field(previous, "paused_turn");
+                        if (!pause.empty()) cursor.update(Json{{"pause_turn", pause}, {"inherited_pause", true}});
+                        binding["handoff_cursor"] = std::move(cursor);
+                        binding["cursor_route"] = chat;
+                        binding.erase("disconnected_at");
+                        binding.erase("paused_turn");
+                    }
                     bindings[thread] = binding;
                     save(control / "bindings.json", bindings);
                     config_["groups"][chat] = binding;
@@ -1078,6 +1185,12 @@ private:
         }
     }
     fs::path desktop_cursor_path(const std::string& thread) const {
+        for (const auto& binding : config_.at("groups")) {
+            const auto route = field(binding, "cursor_route");
+            if (!route.empty() && field(binding, "thread_id") == thread) {
+                return directory_ / ("desktop-cursor-" + thread + "-" + route + ".json");
+            }
+        }
         return directory_ / ("desktop-cursor-" + thread + ".json");
     }
     Json desktop_cursor(const std::string& thread) const {
@@ -1214,7 +1327,7 @@ private:
             {"type", "default"}, {"behaviors", Json::array({callback})}};
     }
     Json overview_card(size_t page, bool expanded) const {
-        struct Row { std::string title; RunStatus state; bool paused; bool private_chat; };
+        struct Row { std::string title; RunStatus state; bool paused; bool private_chat; bool disconnected; };
         std::vector<Row> rows;
         size_t counts[5]{}, paused_count = 0;
         const auto pending = pending_statuses();
@@ -1228,15 +1341,25 @@ private:
             const bool paused = !field(desktop_cursor(thread), "pause_turn").empty();
             ++counts[static_cast<size_t>(state)];
             paused_count += paused;
-            rows.push_back({limit_group_name(std::move(title)), state, paused, false});
+            rows.push_back({limit_group_name(std::move(title)), state, paused, false, false});
         }
         const auto control = local_path(field(config_, "control_directory"));
+        size_t disconnected_count = 0;
         if (!control.empty()) {
+            const auto saved = read_object(control / "bindings.json");
+            for (const auto& [thread, group] : saved.items()) {
+                if (!group.contains("disconnected_at") || group.contains("handoff_target")) continue;
+                const auto title = field(group, "title");
+                const auto state = run_status(group, pending);
+                ++counts[static_cast<size_t>(state)];
+                ++disconnected_count;
+                rows.push_back({limit_group_name(title.empty() ? "会话 " + thread.substr(0, 8) : title), state, false, false, true});
+            }
             const auto binding = read_object(control / "private-binding.json");
             if (!field(binding, "recipient").empty() && field(binding, "recipient") == field(config_, "allowed_sender")) {
                 const auto state = run_status(binding, pending);
                 ++counts[static_cast<size_t>(state)];
-                rows.push_back({limit_group_name(field(binding, "title")), state, false, true});
+                rows.push_back({limit_group_name(field(binding, "title")), state, false, true, false});
             }
         }
         std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.state < b.state; });
@@ -1246,8 +1369,9 @@ private:
         const auto plain = [](const std::string& text) { return Json{{"tag", "plain_text"}, {"content", text}}; };
         const auto div = [&](const std::string& text) { return Json{{"tag", "div"}, {"text", plain(text)}}; };
         const bool interactive = config_.value("enable_card_actions", false);
-        auto summary = "已绑定 " + std::to_string(rows.size()) + " · 工作中 " + std::to_string(counts[0]) +
+        auto summary = "已绑定 " + std::to_string(rows.size() - disconnected_count) + " · 工作中 " + std::to_string(counts[0]) +
             " · 飞书暂停 " + std::to_string(paused_count);
+        if (disconnected_count) summary += " · 群已解散 " + std::to_string(disconnected_count) + "（在 CoPoster 设置中重连）";
         if (rows.empty()) summary = "当前没有绑定的 Codex 对话。";
         auto elements = Json::array({div(summary)});
         if (interactive) elements.push_back(overview_button("刷新", page, expanded));
@@ -1256,8 +1380,9 @@ private:
         for (auto i = page * page_size; i < std::min(rows.size(), (page + 1) * page_size); ++i) {
             const auto& row = rows[i];
             const auto status = static_cast<size_t>(row.state);
-            details.push_back(div(row.title + "\n" + std::string(indicators[status]) + std::string(status_labels[status]) +
-                " · " + (row.private_chat ? "飞书私聊" : (row.paused ? "飞书已暂停" : "飞书可传送"))));
+            const auto route = row.disconnected ? "飞书群已解散 · 在 CoPoster 设置中重连" :
+                (row.private_chat ? "飞书私聊" : (row.paused ? "飞书已暂停" : "飞书可传送"));
+            details.push_back(div(row.title + "\n" + std::string(indicators[status]) + std::string(status_labels[status]) + " · " + route));
         }
         auto panel_title = std::string("对话详情");
         if (pages > 1) {
@@ -1288,7 +1413,10 @@ private:
     }
     Json feishu(std::vector<std::string> arguments) const {
         const auto response = Json::parse(run(lark(std::move(arguments))));
-        if (!response.value("ok", false)) throw std::runtime_error("Feishu operation rejected");
+        if (!response.value("ok", false)) {
+            const auto error = response.value("error", Json::object());
+            throw ExternalError(error.contains("code") ? error.at("code").dump() : "", field(error, "message"));
+        }
         return response.value("data", Json::object());
     }
     static Json status_card(const std::string& title, const std::string& description) {
@@ -1672,6 +1800,7 @@ private:
         }
         if (paused) {
             deliver_group(chat);
+            if (!groups.contains(chat)) return;
             cursor.erase("pause_turn");
             cursor.erase("inherited_pause");
             cursor["last_wake"] = id;
@@ -1893,6 +2022,12 @@ private:
                 std::cerr << "Delivery: " << error.what() << '\n';
                 try {
                     auto state = read_object(path);
+                    const auto chat = field(state, "chat_id");
+                    const auto rejected = dynamic_cast<const ExternalError*>(&error);
+                    if (rejected && config_.at("groups").contains(chat)) {
+                        if (rejected->code == dissolved_chat_code && detach_dissolved(chat, {{"chat_status", "dissolved"}})) continue;
+                        if (rejected->code == outside_chat_code && detach_dissolved(chat, group_info(chat))) continue;
+                    }
                     const auto status = field(state, "state");
                     if (status != "received" && status != "queue_requested" && status != "codex_completed" &&
                         status != "feishu_accepted") continue;
@@ -2118,19 +2253,19 @@ private:
                 return;
             }
             const auto content = Json{{"text", state.at("final_answer")}}.dump();
-            const auto result = Json::parse(run(lark({"im", "+messages-send",
+            const auto result = feishu({"im", "+messages-send",
                 private_chat ? "--user-id" : "--chat-id", private_chat ? field(binding, "recipient") : chat,
-                "--msg-type", "text", "--content", content, "--idempotency-key", state.at("message_id").get<std::string>()})));
-            if (!result.value("ok", false) || field(result.at("data"), "chat_id") != chat) {
+                "--msg-type", "text", "--content", content, "--idempotency-key", state.at("message_id").get<std::string>()});
+            if (field(result, "chat_id") != chat) {
                 throw std::runtime_error("Feishu send destination did not match the bound group");
             }
-            state.update(Json{{"state", "feishu_accepted"}, {"result_id", result.at("data").at("message_id")}});
+            state.update(Json{{"state", "feishu_accepted"}, {"result_id", result.at("message_id")}});
             state.erase("retry_at");
             state.erase("attempts");
             save(path, state);
         }
-        const auto result = Json::parse(run(lark({"api", "GET", "/open-apis/im/v1/messages/" + field(state, "result_id")})));
-        const auto& item = result.at("data").at("items").at(0);
+        const auto result = feishu({"api", "GET", "/open-apis/im/v1/messages/" + field(state, "result_id")});
+        const auto& item = result.at("items").at(0);
         const auto body = Json::parse(item.at("body").at("content").get<std::string>());
         if (field(item, "chat_id") != chat || body.at("text") != state.at("final_answer")) {
             throw std::runtime_error("Feishu read-back did not match the expected group and output");
