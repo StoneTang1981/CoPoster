@@ -33,7 +33,7 @@ If CoPoster is already installed, keep its startup configuration, group bindings
 
 ## 3. Start CoPoster
 
-From the repository root, run the following using the agent's background PowerShell tool as the signed-in Windows user. Substitute the user's Lark CLI profile. This uses a logon task for the current user, so use an interactive Windows session. If local policy denies task registration, report that error to the user.
+From the repository root, run the following using the agent's background PowerShell tool as the current Windows user. Substitute the user's Lark CLI profile. Setup registers logon tasks for that user. If Task Scheduler cannot start them immediately, setup starts the programs in the current user session. If local policy denies task registration, report that error to the user.
 
 ```powershell
 & .\scripts\setup-coposter.ps1 -NonInteractive -NoBrowser -Profile '<profile>' -Binary $binary

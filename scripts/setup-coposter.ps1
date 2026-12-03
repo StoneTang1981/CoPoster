@@ -99,7 +99,25 @@ foreach ($name in $tasks.Keys) {
         $action = New-ScheduledTaskAction -Execute $exe -Argument ('"' + $config + '" ' + $tasks[$name]) -WorkingDirectory $root
         Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $options | Out-Null
     }
-    if ((Get-ScheduledTask -TaskName $name).State -ne 'Running') { Start-ScheduledTask -TaskName $name }
+    if ((Get-ScheduledTask -TaskName $name).State -ne 'Running') {
+        try { Start-ScheduledTask -TaskName $name }
+        catch { Write-Warning "Windows Task Scheduler did not start $name. Checking current-session startup." }
+    }
+}
+for ($attempt = 0; $attempt -lt 12; $attempt++) {
+    if (!(@($tasks.Keys | Where-Object { (Get-ScheduledTask -TaskName $_).State -ne 'Running' }).Count)) { break }
+    Start-Sleep -Milliseconds 250
+}
+# A background agent can run under the correct user before an interactive logon token is available to Task Scheduler.
+$processes = @(Get-CimInstance Win32_Process -Filter "Name='coposter.exe'" | Where-Object {
+    $_.ExecutablePath -eq $exe -and $_.CommandLine.Contains($config)
+})
+foreach ($name in $tasks.Keys) {
+    $option = $tasks[$name]
+    if ((Get-ScheduledTask -TaskName $name).State -eq 'Running' -or
+        ($processes | Where-Object { $_.CommandLine.EndsWith(" $option") })) { continue }
+    Write-Host "$name is starting in the current user session. The Windows logon task remains registered."
+    Start-Process -FilePath $exe -ArgumentList @(('"' + $config + '"'), $option) -WorkingDirectory $root -WindowStyle Hidden
 }
 Write-Host '4. 在设置页的「飞书私聊设置」完成对话绑定和收发验证。'
 & (Join-Path $PSScriptRoot 'open-settings.ps1') -NoBrowser:$NoBrowser
