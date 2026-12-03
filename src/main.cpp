@@ -507,13 +507,13 @@ public:
             auto& groups = config_["groups"];
             for (auto item = groups.begin(); item != groups.end();) {
                 const auto saved = existing.value(field(item.value(), "thread_id"), Json::object());
-                if (!saved.empty() && (saved.contains("handoff_target") || saved.contains("disconnected_at") ||
+                if (!saved.empty() && (saved.contains("handoff_target") || saved.contains("disconnected_at") || saved.contains("unbound") ||
                     field(saved, "chat_id") != item.key())) item = groups.erase(item);
                 else ++item;
             }
             for (const auto& [thread, binding] : existing.items()) {
                 const auto chat = field(binding, "chat_id");
-                if (!chat.empty() && !binding.contains("handoff_target") && !binding.contains("disconnected_at") &&
+                if (!chat.empty() && !binding.contains("handoff_target") && !binding.contains("disconnected_at") && !binding.contains("unbound") &&
                     !groups.contains(chat)) groups[chat] = binding;
             }
             for (auto item = groups.begin(); item != groups.end();) {
@@ -583,6 +583,7 @@ public:
             if (std::chrono::steady_clock::now() >= next_discovery) {
                 const auto control = local_path(field(config_, "control_directory"));
                 if (!control.empty()) save(control / "heartbeat.json", {{"time", epoch_now()}});
+                process_unbinds();
                 process_handoffs();
                 observe_desktop_deletions();
                 process_deletions();
@@ -691,7 +692,7 @@ private:
             throw;
         }
     }
-    void stop_group_jobs(const std::string& chat, const std::string& thread) {
+    void stop_group_jobs(const std::string& chat, const std::string& thread, const char* reason) {
         for (const auto& entry : fs::directory_iterator(directory_)) {
             if (entry.path().extension() != ".json") continue;
             auto job = read_object(entry.path());
@@ -700,7 +701,7 @@ private:
             if (phase == "received" || phase == "queued" || phase == "queue_requested" || phase == "control_requested" ||
                 phase == "codex_completed" || phase == "feishu_accepted") {
                 job["disconnected_stage"] = phase;
-                job["state"] = "group_disconnected";
+                job["state"] = reason;
                 job.erase("retry_at");
             } else if (!job.contains("progress_retry_at")) continue;
             job.erase("progress_retry_at");
@@ -719,13 +720,59 @@ private:
         binding["paused_turn"] = field(desktop_cursor(thread), "pause_turn");
         binding["disconnected_at"] = epoch_now();
         auto saved = read_object(control / "bindings.json");
-        stop_group_jobs(chat, thread);
+        stop_group_jobs(chat, thread, "group_disconnected");
         saved[thread] = std::move(binding);
         save(control / "bindings.json", saved);
         groups.erase(chat);
         std::erase_if(approvals_, [&](const auto& entry) { return entry.second.chat == chat; });
         std::cout << "GROUP_DISCONNECTED " << thread << ' ' << chat << std::endl;
         return true;
+    }
+    bool unbind_group(const fs::path& control, const Json& request) {
+        const auto thread = field(request, "thread");
+        const auto chat = field(request, "chat");
+        if (!handoff_thread_id(thread) || chat.empty()) return false;
+        const auto file = control / "bindings.json";
+        auto saved = read_object(file);
+        auto& groups = config_.at("groups");
+        auto binding = saved.value(thread, groups.value(chat, Json::object()));
+        if (binding.contains("unbound") || binding.contains("handoff_target") || field(binding, "thread_id") != thread ||
+            field(binding, "cursor_route") != field(request, "generation") ||
+            (saved.contains(thread) && field(binding, "chat_id") != chat) ||
+            (groups.contains(chat) && field(groups.at(chat), "thread_id") != thread)) return false;
+        const auto deletion = read_object(control / "deletions" / (thread + ".json"));
+        if (deletion.value("codex_deleted", false) || (field(deletion, "status") != "failed" && !deletion.empty())) return false;
+        const auto handoffs = read_object(control / "settings.json").value("handoff_requests", Json::object());
+        if (handoff_in_progress(handoffs.value(thread, Json::object()))) return false;
+        if (!binding.contains("disconnected_at")) binding["paused_turn"] = field(desktop_cursor(thread), "pause_turn");
+        binding["chat_id"] = chat;
+        binding.erase("disconnected_at");
+        auto history = binding.value("unbinding_history", Json::array());
+        binding["unbound"] = {{"at", epoch_now()}, {"version", history.size() + 1}, {"chat_id", chat}};
+        history.push_back(binding.at("unbound"));
+        binding["unbinding_history"] = std::move(history);
+        stop_group_jobs(chat, thread, "group_unbound");
+        saved[thread] = std::move(binding);
+        save(file, saved);
+        groups.erase(chat);
+        std::erase_if(approvals_, [&](const auto& item) { return item.second.chat == chat; });
+        std::cout << "GROUP_UNBOUND " << thread << ' ' << chat << std::endl;
+        return true;
+    }
+    void process_unbinds() {
+        const auto control = local_path(field(config_, "control_directory"));
+        const auto requests = control / "unbind-requests";
+        if (control.empty() || !fs::is_directory(requests)) return;
+        std::lock_guard lock(mutex_);
+        for (const auto& entry : fs::directory_iterator(requests)) {
+            if (entry.path().extension() != ".json") continue;
+            try {
+                unbind_group(control, read_object(entry.path()));
+                fs::remove(entry.path());
+            } catch (const std::exception& error) {
+                std::cerr << "Group unbind: " << error.what() << '\n';
+            }
+        }
     }
     bool routing_held(const std::string& thread) const {
         const auto control = local_path(field(config_, "control_directory"));
@@ -871,6 +918,10 @@ private:
         // Publish the route, initial cursor and old-route tombstone in one atomic write.
         saved[source] = {{"thread_id", source}, {"chat_id", chat}, {"handoff_target", destination}};
         if (disconnected) saved[source]["disconnected_at"] = next.at("disconnected_at");
+        if (next.contains("unbinding_history")) {
+            saved[source]["unbinding_history"] = next.at("unbinding_history");
+            next.erase("unbinding_history");
+        }
         saved[destination] = next;
         save(binding_file, saved);
         if (disconnected) return "交接已完成，原群已解散，请为新会话手动重连";
@@ -1069,7 +1120,10 @@ private:
                 if (thread.empty() || field(meta, "cwd").empty() || routing_held(thread)) continue;
                 const auto previous = bindings.value(thread, Json::object());
                 const auto recovery = reconnect.value(thread, Json::object());
-                const bool reconnecting = previous.contains("disconnected_at") && !previous.contains("handoff_target") &&
+                const auto unbound = previous.value("unbound", Json::object());
+                const auto version = unbound.value("version", 0);
+                const bool reconnecting = !previous.contains("handoff_target") &&
+                    (previous.contains("disconnected_at") || version > 0) && recovery.value("unbind_version", 0) == version &&
                     field(recovery, "old_chat") == field(previous, "chat_id") && !field(recovery, "old_chat").empty();
                 if (bindings.contains(thread) && !reconnecting) continue;
                 const auto reservation = handoffs.value(field(meta, "forked_from_id"), Json::object());
@@ -1105,7 +1159,10 @@ private:
                     }
                     if (chat.empty()) {
                         const auto appearance = config_.value("group_appearance", Json::object());
-                        const auto key = reconnecting ? "co-r-" + field(recovery, "old_chat") : "co-" + thread;
+                        auto compact_id = thread;
+                        std::erase(compact_id, '-');
+                        const auto key = version > 0 ? "co-u-" + compact_id + "-" + std::to_string(version) :
+                            (reconnecting ? "co-r-" + field(recovery, "old_chat") : "co-" + thread);
                         const auto params = Json{{"set_bot_manager", true}, {"user_id_type", "open_id"}, {"uuid", key}};
                         const auto group = Json{{"name", limit_group_name(appearance.value("prefix", std::string("Codex：")) + title)},
                             {"owner_id", owner}, {"user_id_list", Json::array({owner})}, {"chat_type", "private"}, {"chat_mode", "group"}};
@@ -1127,6 +1184,10 @@ private:
                         if (!pause.empty()) cursor.update(Json{{"pause_turn", pause}, {"inherited_pause", true}});
                         binding["handoff_cursor"] = std::move(cursor);
                         binding["cursor_route"] = chat;
+                        if (version > 0) {
+                            binding["cursor_route"] = chat + "-u" + std::to_string(version);
+                            binding.erase("unbound");
+                        }
                         binding.erase("disconnected_at");
                         binding.erase("paused_turn");
                     }
@@ -1327,7 +1388,12 @@ private:
             {"type", "default"}, {"behaviors", Json::array({callback})}};
     }
     Json overview_card(size_t page, bool expanded) const {
-        struct Row { std::string title; RunStatus state; bool paused; bool private_chat; bool disconnected; };
+        struct Row {
+            std::string title;
+            RunStatus state;
+            bool paused, private_chat, disconnected;
+            std::string thread, chat, generation;
+        };
         std::vector<Row> rows;
         size_t counts[5]{}, paused_count = 0;
         const auto pending = pending_statuses();
@@ -1341,25 +1407,26 @@ private:
             const bool paused = !field(desktop_cursor(thread), "pause_turn").empty();
             ++counts[static_cast<size_t>(state)];
             paused_count += paused;
-            rows.push_back({limit_group_name(std::move(title)), state, paused, false, false});
+            rows.push_back({limit_group_name(std::move(title)), state, paused, false, false, thread, chat, field(binding, "cursor_route")});
         }
         const auto control = local_path(field(config_, "control_directory"));
         size_t disconnected_count = 0;
         if (!control.empty()) {
             const auto saved = read_object(control / "bindings.json");
             for (const auto& [thread, group] : saved.items()) {
-                if (!group.contains("disconnected_at") || group.contains("handoff_target")) continue;
+                if (!group.contains("disconnected_at") || group.contains("handoff_target") || group.contains("unbound")) continue;
                 const auto title = field(group, "title");
                 const auto state = run_status(group, pending);
                 ++counts[static_cast<size_t>(state)];
                 ++disconnected_count;
-                rows.push_back({limit_group_name(title.empty() ? "会话 " + thread.substr(0, 8) : title), state, false, false, true});
+                rows.push_back({limit_group_name(title.empty() ? "会话 " + thread.substr(0, 8) : title), state, false, false, true,
+                    thread, field(group, "chat_id"), field(group, "cursor_route")});
             }
             const auto binding = read_object(control / "private-binding.json");
             if (!field(binding, "recipient").empty() && field(binding, "recipient") == field(config_, "allowed_sender")) {
                 const auto state = run_status(binding, pending);
                 ++counts[static_cast<size_t>(state)];
-                rows.push_back({limit_group_name(field(binding, "title")), state, false, true, false});
+                rows.push_back({limit_group_name(field(binding, "title")), state, false, true, false, {}, {}, {}});
             }
         }
         std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.state < b.state; });
@@ -1382,7 +1449,17 @@ private:
             const auto status = static_cast<size_t>(row.state);
             const auto route = row.disconnected ? "飞书群已解散 · 在 CoPoster 设置中重连" :
                 (row.private_chat ? "飞书私聊" : (row.paused ? "飞书已暂停" : "飞书可传送"));
-            details.push_back(div(row.title + "\n" + std::string(indicators[status]) + std::string(status_labels[status]) + " · " + route));
+            auto label = div(row.title + "\n" + std::string(indicators[status]) + std::string(status_labels[status]) + " · " + route);
+            if (interactive && !row.private_chat && !control.empty()) {
+                auto button = overview_button("解除绑定", page, true);
+                button["behaviors"][0]["value"]["unbind"] = {{"thread", row.thread}, {"chat", row.chat}, {"generation", row.generation}};
+                const auto tail = row.chat.substr(row.chat.size() > 8 ? row.chat.size() - 8 : 0);
+                button["confirm"] = {{"title", plain("解除绑定")}, {"text", plain(row.title + "（群尾号 " + tail + "）\nCodex 对话和历史将保留。")}};
+                details.push_back({{"tag", "column_set"}, {"columns", Json::array({
+                    {{"tag", "column"}, {"width", "weighted"}, {"weight", 1}, {"elements", Json::array({std::move(label)})}},
+                    {{"tag", "column"}, {"width", "auto"}, {"elements", Json::array({std::move(button)})}}
+                })}});
+            } else details.push_back(std::move(label));
         }
         auto panel_title = std::string("对话详情");
         if (pages > 1) {
@@ -1568,6 +1645,7 @@ private:
             if (field(card, "recipient") != field(event, "operator_id") ||
                 field(card, "chat_id") != field(event, "chat_id") ||
                 field(card, "message_id") != field(event, "message_id")) return;
+            if (action.contains("unbind") && action.at("unbind").is_object()) unbind_group(control, action.at("unbind"));
             update_card(field(card, "message_id"), overview_card(action.value("page", size_t{0}), action.value("expanded", false)));
             card["last_updated"] = epoch_now();
             save(card_file, card);

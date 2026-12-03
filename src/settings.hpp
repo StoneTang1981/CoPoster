@@ -32,7 +32,7 @@ static Json visible_bindings(const Json& config, const fs::path& control) {
         }
     }
     for (auto it = bindings.begin(); it != bindings.end();) {
-        if (!field(it.value(), "handoff_target").empty()) it = bindings.erase(it);
+        if (it.value().contains("handoff_target") || it.value().contains("unbound")) it = bindings.erase(it);
         else ++it;
     }
     return bindings;
@@ -220,6 +220,10 @@ function listBindings(s){
  $('bindings').replaceChildren(...Object.values(s.bindings||{}).map(b=>{
   const li=document.createElement('li'), job=(s.deletions||{})[b.thread_id];
   li.textContent=(b.title||b.thread_id)+' · '+b.chat_id;
+  const unbind=document.createElement('button');unbind.textContent='解除绑定';
+  unbind.onclick=()=>{if(window.confirm('解除这条飞书群绑定？Codex 对话和历史将保留。'))
+   save({action:'unbind',thread:b.thread_id,chat:b.chat_id,generation:b.cursor_route||''});};
+  li.append(' ',unbind);
   if(b.disconnected_at){
    li.append(' · 飞书群已解散');
    const field=document.createElement('input'), button=document.createElement('button');
@@ -294,7 +298,7 @@ async function loadDiagnostics(){
   else li.append(' · 普通群消息权限待实际收件确认');
   const labels={received:'已收到',queue_requested:'Codex 受理待确认',queued:'已交给 Codex',
     codex_completed:'结果待发送',feishu_accepted:'飞书已受理',verified:'飞书已回查',
-    suppressed:'已暂停丢弃',resume_consumed:'已用于恢复',group_disconnected:'群已解散，停止投递'};
+    suppressed:'已暂停丢弃',resume_consumed:'已用于恢复',group_disconnected:'群已解散，停止投递',group_unbound:'已解除绑定，停止投递'};
   for(const [id,j] of recent.slice(0,3)){
    const row=document.createElement('div');
    row.textContent=(labels[j.state]||j.state)+(j.attempts?' · 失败 '+j.attempts+' 次':'');
@@ -611,22 +615,43 @@ static void settings_ui(const fs::path& config_file) {
                         throw std::runtime_error("会话或群 ID 无效");
                     }
                     const auto pairing = read_object(control / "private-setup.json");
-                    if (handoff_reserved(settings.value("handoff_requests", Json::object()), thread)) {
+                    const auto binding = read_object(control / "bindings.json").value(thread, Json::object());
+                    if (!binding.contains("unbound") && handoff_reserved(settings.value("handoff_requests", Json::object()), thread)) {
                         throw std::runtime_error("该对话正在等待交接迁移");
                     }
-                    if (!field(read_object(control / "bindings.json").value(thread, Json::object()), "handoff_target").empty()) {
+                    if (binding.contains("handoff_target")) {
                         throw std::runtime_error("该对话的飞书群已交接给新会话");
                     }
-                    if (read_object(control / "bindings.json").value(thread, Json::object()).contains("disconnected_at")) {
+                    if (binding.contains("disconnected_at")) {
                         throw std::runtime_error("请使用该对话旁的手动重连按钮");
                     }
                     if ((pairing.value("expires_at", std::int64_t{0}) > epoch_now() && field(pairing, "thread_id") == thread) ||
                         field(read_object(control / "private-binding.json"), "thread_id") == thread) {
                         throw std::runtime_error("该对话用于 CodexPoster 私聊");
                     }
-                    settings["manual"][thread] = chat;
+                    if (binding.contains("unbound")) {
+                        settings["reconnect"][thread] = {{"old_chat", field(binding, "chat_id")}, {"chat", chat},
+                            {"unbind_version", binding.at("unbound").at("version")}};
+                    } else settings["manual"][thread] = chat;
                     save(settings_file, settings);
                     response = Json{{"message", "绑定请求已保存，常驻服务会处理"}}.dump();
+                } else if (action == "unbind") {
+                    const auto thread = field(data, "thread");
+                    const auto chat = field(data, "chat");
+                    const auto bindings = visible_bindings(config, control);
+                    const auto binding = bindings.value(thread, Json::object());
+                    if (!handoff_thread_id(thread) || binding.empty() || field(binding, "chat_id") != chat ||
+                        field(binding, "cursor_route") != field(data, "generation")) {
+                        throw std::runtime_error("群绑定已变更，请刷新设置页");
+                    }
+                    if (handoff_in_progress(settings.value("handoff_requests", Json::object()).value(thread, Json::object()))) {
+                        throw std::runtime_error("请先完成或取消该会话的交接迁移");
+                    }
+                    const auto requests = control / "unbind-requests";
+                    fs::create_directories(requests);
+                    save(requests / (thread + ".json"), {{"thread", thread}, {"chat", chat},
+                        {"generation", field(binding, "cursor_route")}});
+                    response = Json{{"message", "已提交解除绑定请求"}}.dump();
                 } else if (action == "reconnect") {
                     const auto thread = field(data, "thread");
                     const auto chat = field(data, "chat");
@@ -644,7 +669,7 @@ static void settings_ui(const fs::path& config_file) {
                         throw std::runtime_error("交接处理中，请在新会话下重连");
                     }
                     const auto previous = settings.value("reconnect", Json::object()).value(thread, Json::object());
-                    if (field(previous, "old_chat") != old_chat || field(previous, "chat") != chat) {
+                    if (field(previous, "old_chat") != old_chat || field(previous, "chat") != chat || previous.contains("unbind_version")) {
                         settings["reconnect"][thread] = {{"old_chat", old_chat}, {"chat", chat}};
                         save(settings_file, settings);
                     }
