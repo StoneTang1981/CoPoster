@@ -48,7 +48,7 @@ try {
     if (!(Test-Path -LiteralPath $cmake -PathType Leaf) -or
         !(Test-Path -LiteralPath $gxx -PathType Leaf) -or
         !(Test-Path -LiteralPath $ninja -PathType Leaf)) {
-        Invoke-BuildCommand $bash @('-lc', ' ')
+        Invoke-BuildCommand $bash @('-lc', 'pacman-key --init && pacman-key --populate msys2')
         Invoke-BuildCommand $bash @('-lc', 'pacman --noconfirm -Syu')
         Invoke-BuildCommand $bash @('-lc', 'pacman --noconfirm -Syu --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja')
     }
