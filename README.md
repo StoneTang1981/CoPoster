@@ -4,8 +4,8 @@ CoPoster is a Windows-native C++ bridge between Codex Desktop and Feishu. It rou
 
 ## Requirements
 
-- Windows, Codex Desktop, and Lark CLI.
-- CMake 3.20 or later and a C++20 compiler. CMake uses a system installation of nlohmann/json or downloads it at configure time.
+- Windows, Git, Codex Desktop, and Lark CLI.
+- A C++20 compiler. The default x64 Windows build script installs native MinGW-w64, CMake, and Ninja in a user-writable directory. The MSVC alternative uses Visual Studio and CMake. CMake uses a system installation of nlohmann/json or downloads it at configure time.
 - A Feishu custom app with bot capability enabled and a matching local Lark CLI profile. Publish the `im.message.receive_v1` long-connection subscription and the permissions for the features you plan to use.
 
 | Feature | Feishu configuration |
@@ -20,13 +20,14 @@ CoPoster is a Windows-native C++ bridge between Codex Desktop and Feishu. It rou
 
 ## Build and set up
 
-Run from the repository root in PowerShell. This example uses a Visual Studio generator.
+Run from the repository root in PowerShell as the signed-in Windows user.
 
 ```powershell
-cmake -S . -B temp/build
-cmake --build temp/build --config Release
-.\scripts\setup-coposter.ps1 -Binary .\temp\build\Release\coposter.exe
+.\scripts\build-windows.ps1
+.\scripts\setup-coposter.ps1 -Binary .\temp\build-mingw\coposter.exe
 ```
+
+The default build uses the MSYS2 UCRT64 toolchain in the current user's profile. Use `-ToolchainDirectory` to choose another writable location without spaces. For the Visual Studio alternative, run `scripts\build-windows.ps1 -Toolchain MSVC` with Visual Studio C++ tools and CMake already installed, and pass `temp\build\Release\coposter.exe` to setup.
 
 The setup script validates the bot identity, creates the local startup configuration, registers two Windows logon tasks, and opens [CoPoster Settings](http://127.0.0.1:18763/). The tasks run the native service and settings page under the current Windows account. Setup accepts explicit paths for Codex CLI and Lark CLI if they are installed outside their usual locations.
 
