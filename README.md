@@ -59,3 +59,7 @@ The setup script creates `temp\cpp-service\config.windows.json`. The service and
 Message records and diagnostics are stored locally. CoPoster deduplicates by Feishu message ID and checks Codex's queue or history before retrying a submission with an uncertain outcome. In settings, **运行诊断** (Run Diagnostics) shows recent delivery status and can retry eligible failures.
 
 CoPoster is an independent project.
+
+## Contributing
+
+Fork the repository and open a pull request against `main`. The repository owner reviews the latest commit and merges the pull request manually after the `coposter/owner-review` check passes. A new commit requires a new approval. GitHub Actions refreshes the check periodically. After reviewing, the owner can also comment `/refresh-review` to request an immediate refresh.
