@@ -3,6 +3,46 @@
 #include <utility>
 #include <io.h>
 
+static std::string resolve_codex_cli(const std::string& configured) {
+    const auto executable = local_path(configured);
+    const auto resources = executable.parent_path();
+    const auto app = resources.parent_path();
+    const auto package = app.parent_path().filename().wstring();
+    if (_wcsicmp(executable.filename().c_str(), L"codex.exe") != 0 ||
+        _wcsicmp(resources.filename().c_str(), L"resources") != 0 || _wcsicmp(app.filename().c_str(), L"app") != 0 ||
+        !package.starts_with(L"OpenAI.Codex_") || !package.ends_with(L"_2p2nqsd0c76g0")) return configured;
+
+    // Microsoft Store paths include the version. Query registrations for this user before starting a Codex process.
+    constexpr auto family = L"OpenAI.Codex_2p2nqsd0c76g0";
+    constexpr auto filters = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT;
+    UINT32 count = 0, length = 0;
+    if (FindPackagesByPackageFamily(family, filters, &count, nullptr, &length, nullptr, nullptr) != ERROR_INSUFFICIENT_BUFFER) {
+        return configured;
+    }
+    std::vector<wchar_t> names_buffer(length);
+    std::vector<PWSTR> names(count);
+    if (FindPackagesByPackageFamily(family, filters, &count, names.data(), &length, names_buffer.data(), nullptr) != ERROR_SUCCESS) {
+        return configured;
+    }
+    const wchar_t* newest = nullptr;
+    fs::path candidate;
+    for (UINT32 i = 0; i < count; ++i) {
+        if (newest && CompareStringEx(LOCALE_NAME_INVARIANT, SORT_DIGITSASNUMBERS, names[i], -1, newest, -1,
+                nullptr, nullptr, 0) != CSTR_GREATER_THAN) continue;
+        UINT32 path_length = 0;
+        if (GetPackagePathByFullName(names[i], &path_length, nullptr) != ERROR_INSUFFICIENT_BUFFER) continue;
+        std::vector<wchar_t> path(path_length);
+        if (GetPackagePathByFullName(names[i], &path_length, path.data()) != ERROR_SUCCESS) continue;
+        const auto installed = fs::path(path.data()) / L"app" / L"resources" / L"codex.exe";
+        std::error_code error;
+        if (fs::is_regular_file(installed, error)) {
+            newest = names[i];
+            candidate = installed;
+        }
+    }
+    return candidate.empty() ? configured : path_text(candidate);
+}
+
 class WinHandle {
 public:
     explicit WinHandle(HANDLE handle = nullptr) : handle_(handle) {}
