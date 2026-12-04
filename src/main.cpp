@@ -6,6 +6,7 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include <appmodel.h>
 #include <shellapi.h>
 #else
 #include <spawn.h>
@@ -82,6 +83,8 @@ static std::string process_path(const fs::path& path, const std::string& executa
 #ifdef _WIN32
 #include "process_win.hpp"
 #else
+static std::string resolve_codex_cli(const std::string& configured) { return configured; }
+
 class Process {
 public:
     explicit Process(std::vector<std::string> arguments, bool writable = false, bool capture_errors = false) {
@@ -191,7 +194,7 @@ static std::string field(const Json& value, const char* name) {
 
 class Codex {
 public:
-    explicit Codex(const std::string& cli) : process_({cli, "app-server", "--listen", "stdio://"}, true) {
+    explicit Codex(const std::string& cli) : process_({resolve_codex_cli(cli), "app-server", "--listen", "stdio://"}, true) {
         call("initialize", {{"clientInfo", {{"name", "coposter_groups"}, {"version", "0.1"}}},
             {"capabilities", {{"experimentalApi", true}}}});
         process_.send({{"method", "initialized"}});

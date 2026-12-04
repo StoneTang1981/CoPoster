@@ -3,8 +3,8 @@
 class RemoteCodex {
 public:
     explicit RemoteCodex(const std::string& cli, const std::string& socket)
-        : process_(socket.empty() ? std::vector<std::string>{cli, "app-server", "--listen", "stdio://"}
-                                  : std::vector<std::string>{cli, "app-server", "proxy", "--sock", socket}, true),
+        : process_(socket.empty() ? std::vector<std::string>{resolve_codex_cli(cli), "app-server", "--listen", "stdio://"}
+                                  : std::vector<std::string>{resolve_codex_cli(cli), "app-server", "proxy", "--sock", socket}, true),
           reader_([this] { receive(); }) {}
     ~RemoteCodex() {
         process_.terminate();
