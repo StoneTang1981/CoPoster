@@ -80,6 +80,8 @@ Use `-Action Cancel -SourceThread '<old-id>'` if the handoff fails or is abandon
 
 The setup script creates `temp\cpp-service\config.windows.json`. The service and settings use the same configuration. The principal fields are `profile`, `lark_cli`, `codex_cli`, `allowed_sender`, `sessions_directory`, `control_directory`, `state_directory`, and `groups`. Lark CLI manages its own credentials.
 
+On Windows, when `codex_cli` points to the Microsoft Store copy of Codex, CoPoster looks up the installed Codex package before opening each App Server connection. Store updates can move the executable to a new versioned folder without requiring a configuration edit. Custom CLI paths continue to select the configured executable.
+
 Message records and diagnostics are stored locally. CoPoster deduplicates by Feishu message ID and checks Codex's queue or history before retrying a submission with an uncertain outcome. In settings, **运行诊断** (Run Diagnostics) shows recent delivery status and can retry eligible failures.
 
 CoPoster is an independent project.
