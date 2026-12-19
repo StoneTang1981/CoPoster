@@ -1636,6 +1636,10 @@ private:
             ++entry;
         }
     }
+    static bool overview_expired(const Json& card) {
+        constexpr std::int64_t lifetime = 14 * 24 * 60 * 60;
+        return epoch_now() - card.value("created_at", std::int64_t{0}) >= lifetime;
+    }
     void accept_card(const Json& event) {
         if (field(event, "operator_id") != field(config_, "allowed_sender") || field(event, "action_tag") != "button") return;
         const auto action = Json::parse(field(event, "action_value"), nullptr, false);
@@ -1649,9 +1653,27 @@ private:
                 field(card, "chat_id") != field(event, "chat_id") ||
                 field(card, "message_id") != field(event, "message_id")) return;
             if (action.contains("unbind") && action.at("unbind").is_object()) unbind_group(control, action.at("unbind"));
-            update_card(field(card, "message_id"), overview_card(action.value("page", size_t{0}), action.value("expanded", false)));
-            card["last_updated"] = epoch_now();
-            save(card_file, card);
+            const auto source = field(card, "message_id");
+            const auto page = action.value("page", size_t{0});
+            const auto expanded = action.value("expanded", false);
+            if (!std::regex_match(source, std::regex("om_[A-Za-z0-9_]+"))) return;
+            if (!overview_expired(card)) {
+                try {
+                    update_card(source, overview_card(page, expanded));
+                    card["last_updated"] = epoch_now();
+                    save(card_file, card);
+                    return;
+                } catch (const ExternalError& error) {
+                    if (error.code != "230031") throw;
+                }
+            }
+            const auto job_path = directory_ / ("overview-refresh-" + source + ".json");
+            const auto job = read_object(job_path);
+            if (job.empty() || job.value("attempts", 0) >= 8) {
+                save(job_path, {{"state", "codex_completed"}, {"kind", "dm_status"}, {"refresh_expired", true},
+                    {"message_id", source}, {"chat_id", card.at("chat_id")}, {"recipient", card.at("recipient")},
+                    {"page", page}, {"expanded", expanded}});
+            }
             return;
         }
         const auto key = field(action, "approval");
@@ -2140,15 +2162,25 @@ private:
         const bool same_route = field(overview, "chat_id") == chat &&
             field(overview, "recipient") == field(state, "recipient");
         const auto card = overview_card(state.value("page", size_t{0}), state.value("expanded", false));
-        constexpr std::int64_t card_lifetime = 14 * 24 * 60 * 60;
+        const bool refresh_expired = state.value("refresh_expired", false);
         const auto previous_id = field(overview, "message_id");
         const std::regex message_id("om_[A-Za-z0-9_]+");
         const auto now = epoch_now();
-        if (same_route && std::regex_match(previous_id, message_id) &&
-            now - overview.value("created_at", std::int64_t{0}) < card_lifetime) {
-            if (field(overview, "source") != source) update_card(previous_id, card);
-        } else {
-            const auto sent = feishu({"im", "+messages-reply", "--message-id", source, "--msg-type", "interactive",
+        const bool existing = same_route && std::regex_match(previous_id, message_id);
+        // A queued refresh is tied to the old card. A newer card can satisfy it without posting another one.
+        if (refresh_expired && !existing) throw std::runtime_error("Private status card route changed");
+        bool replace = refresh_expired ? previous_id == source : !existing || overview_expired(overview);
+        if (!replace && !refresh_expired && field(overview, "source") != source) {
+            try {
+                update_card(previous_id, card);
+            } catch (const ExternalError& error) {
+                if (error.code != "230031") throw;
+                replace = true;
+            }
+        }
+        if (replace) {
+            const auto sent = feishu({"im", refresh_expired ? "+messages-send" : "+messages-reply",
+                refresh_expired ? "--user-id" : "--message-id", refresh_expired ? field(state, "recipient") : source, "--msg-type", "interactive",
                 "--content", card.dump(), "--idempotency-key", source + "-overview"});
             const auto result_id = field(sent, "message_id");
             if (field(sent, "chat_id") != chat || !std::regex_match(result_id, message_id)) {
@@ -2159,29 +2191,27 @@ private:
             if (field(item, "chat_id") != chat || field(item, "msg_type") != "interactive") {
                 throw std::runtime_error("Feishu did not confirm the status card in the private chat");
             }
-            const auto old_pin = same_route && overview.value("pinned", false) && std::regex_match(previous_id, message_id)
-                ? previous_id : "";
+            const auto old_pin = existing && overview.value("pinned", false) ? previous_id :
+                (same_route ? field(overview, "old_pin") : "");
             overview = {{"chat_id", chat}, {"recipient", state.at("recipient")}, {"message_id", result_id},
                 {"created_at", now}, {"pinned", false}, {"old_pin", old_pin}};
         }
-        overview["source"] = source;
-        overview["last_updated"] = now;
-        save(card_file, overview);
-        try {
-            if (!overview.value("pinned", false)) {
-                feishu({"api", "POST", "/open-apis/im/v1/pins",
-                    "--data", Json{{"message_id", overview.at("message_id")}}.dump()});
-                overview["pinned"] = true;
-                save(card_file, overview);
-            }
-            const auto old_pin = field(overview, "old_pin");
-            if (old_pin != field(overview, "message_id") && std::regex_match(old_pin, message_id)) {
-                feishu({"api", "DELETE", "/open-apis/im/v1/pins/" + old_pin});
-                overview.erase("old_pin");
-                save(card_file, overview);
-            }
-        } catch (const std::exception& error) {
-            std::cerr << "DM status card Pin: " << error.what() << '\n';
+        if (!refresh_expired || replace) {
+            overview["source"] = source;
+            overview["last_updated"] = now;
+            save(card_file, overview);
+        }
+        if (!overview.value("pinned", false)) {
+            feishu({"api", "POST", "/open-apis/im/v1/pins",
+                "--data", Json{{"message_id", overview.at("message_id")}}.dump()});
+            overview["pinned"] = true;
+            save(card_file, overview);
+        }
+        const auto old_pin = field(overview, "old_pin");
+        if (old_pin != field(overview, "message_id") && std::regex_match(old_pin, message_id)) {
+            feishu({"api", "DELETE", "/open-apis/im/v1/pins/" + old_pin});
+            overview.erase("old_pin");
+            save(card_file, overview);
         }
         state["state"] = "verified";
         state.erase("cards");
